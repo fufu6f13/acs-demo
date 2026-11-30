@@ -1,0 +1,216 @@
+@import './styles/tokens.css';
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply m-0 min-h-screen bg-app font-sans text-primary antialiased;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    @apply focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-0 focus-visible:outline-accent;
+  }
+
+  button:disabled {
+    @apply cursor-not-allowed opacity-50;
+  }
+}
+
+@layer components {
+  .acs-panel {
+    @apply rounded-xl border border-border bg-surface shadow-card;
+  }
+
+  .acs-panel-header {
+    @apply mb-6 border-b border-border pb-4;
+  }
+
+  .acs-control {
+    @apply h-11 w-full min-w-0 rounded-md border border-border bg-app px-3 py-2.5 text-base text-primary placeholder:text-secondary sm:text-sm;
+  }
+
+  .acs-btn-primary {
+    @apply inline-flex min-h-11 items-center justify-center rounded-md bg-accent px-4 py-3 font-semibold text-on-accent transition-opacity hover:opacity-90;
+  }
+
+  .acs-btn-outline {
+    @apply inline-flex min-h-11 items-center justify-center rounded-md border-border px-3 py-2 text-sm text-primary hover:bg-muted;
+  }
+
+  .acs-password-field {
+    @apply relative mt-2;
+  }
+
+  .acs-password-toggle {
+    @apply absolute inset-y-0 right-0 flex w-12 appearance-none items-center justify-center !border-0 !bg-transparent !p-0 !shadow-none text-secondary hover:text-primary focus-visible:outline-none;
+  }
+
+  .acs-password-field:focus-within .acs-control {
+    @apply outline outline-1 outline-offset-0 outline-accent;
+  }
+
+  .acs-password-toggle:focus-visible svg {
+    @apply text-accent;
+  }
+
+  .acs-password-field input::-ms-reveal {
+    display: none;
+  }
+
+  .acs-notice {
+    @apply rounded-md border border-border bg-app p-3;
+  }
+
+  .acs-login-page {
+    @apply flex min-h-dvh flex-col bg-app bg-login bg-cover bg-center bg-no-repeat px-4 py-4 text-primary sm:px-8 sm:py-6;
+  }
+
+  .acs-header {
+    @apply flex items-center justify-between gap-3;
+  }
+
+  .acs-brand-logo {
+    @apply h-8 w-auto max-w-[70%] object-contain sm:h-10;
+  }
+
+  .acs-theme-toggle {
+    @apply inline-flex h-11 w-11 shrink-0 items-center justify-center border-0 bg-transparent p-0 shadow-none text-theme-icon hover:text-accent;
+  }
+
+  .acs-theme-toggle svg {
+    @apply h-5 w-5;
+  }
+
+  .acs-login-content {
+    @apply flex flex-1 items-center justify-center py-8;
+  }
+
+  .acs-login-panel {
+    @apply w-full max-w-md p-5 sm:p-8;
+  }
+
+  .acs-panel-heading {
+    @apply mb-6 border-b border-border pb-5;
+  }
+
+  .acs-panel-eyebrow {
+    @apply mb-3 text-xs font-semibold tracking-widest text-accent;
+  }
+
+  .acs-heading {
+    @apply text-2xl font-bold;
+  }
+
+  .acs-description {
+    @apply mt-2 text-sm text-secondary;
+  }
+
+  .acs-form {
+    @apply space-y-5;
+  }
+
+  .acs-label {
+    @apply block text-sm font-medium;
+  }
+
+  .acs-label>.acs-control {
+    @apply mt-2;
+  }
+
+  .acs-password-field>.acs-control {
+    @apply pr-12;
+  }
+
+  .acs-alert-danger {
+    @apply break-words rounded-md p-3 text-sm text-danger;
+  }
+
+  .acs-footer {
+    @apply text-center text-xs text-secondary;
+  }
+
+  /* 公共页签 */
+  .acs-tab {
+    @apply -mb-px inline-flex min-h-11 items-center justify-center rounded-none border-0 border-b-2 border-transparent bg-transparent px-4 py-3 text-sm font-medium text-secondary hover:text-primary;
+  }
+
+  /* 选中的页签 */
+  .acs-tab-active {
+    @apply border-accent font-semibold text-accent hover:text-accent;
+  }
+
+  .acs-filter-bar {
+    @apply grid gap-3 py-4 sm:grid-cols-2 xl:grid-cols-5;
+  }
+
+  .acs-filter-bar .acs-control {
+    @apply sm:h-9 sm:min-h-9 sm:py-1;
+  }
+
+  .acs-filter-bar .acs-btn-primary,
+  .acs-filter-bar .acs-btn-outline {
+    @apply sm:h-9 sm:min-h-9 sm:py-1;
+  }
+
+  .acs-filter-actions {
+    @apply flex items-center justify-end gap-2;
+  }
+
+  /* 公共刷新按钮 */
+  .acs-refresh-btn {
+    @apply inline-flex h-11 w-11 shrink-0 items-center justify-center border-0 bg-transparent p-0 text-secondary hover:text-accent sm:h-9 sm:w-9;
+  }
+
+  .acs-refresh-btn svg {
+    @apply h-5 w-5;
+  }
+
+  .acs-data-table {
+    @apply w-full text-left text-sm;
+  }
+
+  .acs-data-table th {
+    @apply whitespace-nowrap border-b border-border p-3 text-secondary;
+  }
+
+  .acs-data-table td {
+    @apply border-b border-border p-3 align-middle;
+  }
+
+  .acs-status {
+    @apply inline-flex items-center gap-2 whitespace-nowrap;
+  }
+
+  .acs-status::before {
+    content: '';
+    @apply h-2 w-2 shrink-0 rounded-full bg-current;
+  }
+
+  .acs-drawer {
+    @apply flex h-full w-full max-w-lg flex-col overflow-y-auto bg-surface p-5 text-primary shadow-card sm:p-6;
+  }
+
+  .acs-dialog {
+    @apply m-auto max-h-[95dvh] w-[calc(100%_-_2rem)] max-w-lg overflow-y-auto rounded-xl bg-surface p-5 text-primary shadow-card;
+  }
+
+  .acs-detail-grid {
+    @apply grid grid-cols-2 gap-4 break-words text-sm;
+  }
+
+  .acs-detail-grid dt {
+    @apply mb-1 text-secondary;
+  }
+
+  .acs-qr {
+    @apply mx-auto flex w-fit max-w-full justify-center bg-white p-4;
+  }
+
+  .acs-qr svg {
+    @apply h-auto max-w-full;
+  }
+}

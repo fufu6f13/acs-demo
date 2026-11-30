@@ -1,0 +1,39 @@
+:root {
+    color-scheme: light;
+    --color-app: #f8fafc;
+    --color-surface: #ffffff;
+    --color-muted: #f8fafc;
+    --color-primary: #0f172a;
+    --color-secondary: #64748b;
+    --color-border: #e2e8f0;
+    /* --color-sidebar-border: #222222; */
+    --color-accent: #38bdf8;
+    --color-on-accent: #0f172a;
+    --color-brand: #ba181b;
+    --color-on-brand: #ffffff;
+    --color-danger: #b91c1c;
+    --color-warning: #f59e0b;
+    --color-success: #10b981;
+    --shadow-card: 0 18px 45px #0f172a24;
+    --background-login: url('../assets/login_bg.jpg');
+    --color-theme-icon: #f8fafc;
+    --color-sidebar: #1e293b;
+    --color-sidebar-border: #334155;
+    /* --color-sidebar-primary: #f8fafc;
+--color-sidebar-secondary: #e2e8f0;
+--color-sidebar-muted: #334155; */
+}
+
+[data-theme='dark'] {
+    color-scheme: dark;
+    --color-app: #0f172a;
+    --color-surface: #1e293b;
+    --color-muted: #334155;
+    --color-primary: #f8fafc;
+    --color-secondary: #e2e8f0;
+    --color-border: #334155;
+    /* --color-sidebar-border: #222222; */
+    --color-danger: #ef4444;
+    --shadow-card: 0 18px 45px #0f172a66;
+    --background-login: url('../assets/login_bg.jpg');
+}

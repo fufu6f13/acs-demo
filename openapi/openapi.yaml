@@ -1,0 +1,4005 @@
+openapi: 3.0.3
+info:
+  title: MS-5T18 ACS Backend API
+  version: 2.5.0
+  description: |
+    MS-5T18 门禁考勤系统北向 REST 规范。
+
+    **唯一裁决基准**：`openapi.yaml`。
+    所有响应（成功与失败）皆为同一个封装结构，见 `ApiResponse`。
+
+    路径一律省略上文 `servers` 已包含的 `/api/v1` 前缀。
+    实时推播走 WebSocket `/ws/live-events`（HTTP 101 升级），高频状态请走推播、勿轮询。
+
+servers:
+  - url: https://{host}:8443/api/v1
+    description: 现场 HTTPS
+    variables:
+      host: { default: msi.acs.local }
+
+security:
+  - bearerAuth: []
+
+tags:
+  - { name: Auth, description: 管理员登录与身份 }
+  - { name: Users, description: 人员与多态凭证 }
+  - { name: Doors, description: 门点与远端控制 }
+  - { name: Events, description: 通行事件 }
+  - { name: Sync, description: 名册版本同步 }
+  - { name: Attendance, description: 考勤 }
+  - { name: Parking, description: 停车与访客 }
+  - { name: Arbitration, description: 争议仲裁 }
+  - { name: System, description: 系统运维 }
+  - { name: Monitor, description: 中控实时监控与 WebSocket 推播 }
+  - { name: AccessGroups, description: 权限组与门点时段绑定 }
+  - { name: Security, description: 密码与 MFA 安全策略 }
+  - { name: Display, description: 电视墙看板与看板金钥 }
+  - { name: Devices, description: 设备纳管、认领辅助与运维授权 }
+  - { name: Provision, description: 设备侧认领长轮询与固化回执（mTLS，非 Bearer） }
+
+paths:
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: 管理员登录
+      operationId: loginAdmin
+      security: []
+      description: |
+        `mfa_enabled = 1` 的账号：首次请求省略 `totp_code`，服务端回 `200` 且 `data.mfa_required = true`（不下发 access_token）；
+        客户端带 `totp_code` 重新提交即取得令牌。连续失败达 `max_failed_attempts` 时按 `lockout_duration_min` 锁定并回 429 (2011)。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/OkLogin' }
+        '401': { $ref: '#/components/responses/Err401' }
+        '429': { $ref: '#/components/responses/Err429' }
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: 取得当前管理员信息与数据范围
+      operationId: getCurrentAdmin
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/AdminProfile' }
+        '401': { $ref: '#/components/responses/Err401' }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: 登出（递增 session_version 使既有 JWT 失效）
+      operationId: logoutAdmin
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+
+  /auth/change-password:
+    post:
+      tags: [Auth]
+      summary: 管理员自改密码（校验旧密码与历史记录）
+      operationId: changeAdminPassword
+      description: |
+        成功后 `admin_users.session_version += 1`，既有 JWT 一并作废，客户端须重新登录。
+        新密码须满足 `system_security_policies` 的复杂度要求，且不得与最近 `history_check_count` 次历史密码重复。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangePasswordRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '400': { $ref: '#/components/responses/Err400' }
+        '401': { $ref: '#/components/responses/Err401' }
+        '409':
+          description: 新密码命中历史记录 (ERR_PWD_HISTORY)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /auth/mfa/setup:
+    post:
+      tags: [Auth]
+      summary: 生成 TOTP 绑定密钥与 QR Code（尚未启用）
+      operationId: setupAdminMfa
+      description: |
+        仅生成并暂存待确认密钥，`admin_users.mfa_enabled` 仍为 0；
+        须再调用 `POST /auth/mfa/verify` 验证一次性口令后方正式启用。密钥以 AES-256 密文落库。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/MfaSetupResult' }
+        '409':
+          description: 已启用 MFA，须先解除绑定 (ERR_MFA_ALREADY_ENABLED)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /auth/mfa/verify:
+    post:
+      tags: [Auth]
+      summary: 验证一次性口令并正式启用 TOTP 2FA
+      operationId: verifyAdminMfa
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MfaVerifyRequest' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          mfa_enabled: { type: boolean, example: true }
+                          recovery_codes:
+                            type: array
+                            items: { type: string }
+                            description: 明文仅本次回传一次，请提示用户离线保存
+        '400':
+          description: 口令错误或已过期 (ERR_MFA_INVALID_CODE)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /auth/step-up:
+    post:
+      tags: [Auth]
+      summary: 高危操作前的二次验证（换取 step-up 令牌）
+      operationId: stepUpAuth
+      description: |
+        适用于 `PURGE_DB`、`LOCKDOWN`、`RESTORE_DB`、隐私调阅等动作。
+        成功后返回短效 `step_up_token`，后续高危请求须置于 Header `X-Step-Up-Token`，默认 300 秒有效。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StepUpRequest' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/StepUpResult' }
+        '401':
+          description: 密码或 TOTP 错误 (9002)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '429': { $ref: '#/components/responses/Err429' }
+
+  /users:
+    get:
+      tags: [Users]
+      summary: 分页查询人员
+      operationId: listUsers
+      parameters:
+        - { name: dept_id, in: query, schema: { type: integer } }
+        - { name: user_type, in: query, schema: { $ref: '#/components/schemas/UserType' } }
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/UserStatus' } }
+        - { name: keyword, in: query, schema: { type: string }, description: 工号或姓名模糊查询 }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: page_size, in: query, schema: { type: integer, default: 50, maximum: 200 } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          total: { type: integer }
+                          items:
+                            type: array
+                            items: { $ref: '#/components/schemas/UserSummary' }
+        '403': { $ref: '#/components/responses/Err403' }
+    post:
+      tags: [Users]
+      summary: 创建人员
+      operationId: createUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateUserRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '400': { $ref: '#/components/responses/Err400' }
+        '409': { $ref: '#/components/responses/Err409' }
+
+  /users/{user_id}:
+    parameters:
+      - { name: user_id, in: path, required: true, schema: { type: string }, example: EMP-10023 }
+    get:
+      tags: [Users]
+      summary: 取得人员详情与所有凭证
+      operationId: getUser
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/UserDetail' }
+        '404': { $ref: '#/components/responses/Err404' }
+    put:
+      tags: [Users]
+      summary: 更新人员（必须带 version 做 OCC）
+      operationId: updateUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateUserRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '409': { $ref: '#/components/responses/Err409' }
+    delete:
+      tags: [Users]
+      summary: 停用人员并连动作废凭证
+      operationId: disableUser
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '404': { $ref: '#/components/responses/Err404' }
+
+  /users/{user_id}/credentials:
+    parameters:
+      - { name: user_id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Users]
+      summary: 查询人员绑定的全部通行凭证
+      operationId: listCredentials
+      description: |
+        人脸不回传明文或特征本体，仅回传 `cred_value`（特征的 SHA-256）与 `key_version`；
+        `key_material_enc` 永不出后端。
+      parameters:
+        - { name: cred_type, in: query, schema: { $ref: '#/components/schemas/CredType' } }
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/CredStatus' } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/CredentialSummary' }
+        '403': { $ref: '#/components/responses/Err403' }
+        '404': { $ref: '#/components/responses/Err404' }
+    post:
+      tags: [Users]
+      summary: 绑定凭证（文本型走 JSON，人脸上传走 multipart）
+      operationId: addCredential
+      description: |
+        `cred_type = FACE` 须用 `multipart/form-data` 上传照片，由端侧 NPU 抽取 2048B 特征后加密回传，服务端只加密存储供同步（不跑模型、不做 1:N 比对）、原图不落库；
+        其余凭证类型用 `application/json` 直接提交文本值。
+        录入人脸时同步做 1:N 自碰撞检测，命中相似面孔回 409 (`2008 ERR_BIOMETRIC_AMBIGUITY_DETECTED`)。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateCredentialRequest' }
+          multipart/form-data:
+            schema:
+              type: object
+              required: [cred_type]
+              properties:
+                cred_type: { $ref: '#/components/schemas/CredType' }
+                cred_value: { type: string, description: 文本型凭证值；FACE 时忽略，改传 file }
+                file:
+                  type: string
+                  format: binary
+                  description: 仅 FACE 使用；JPG / PNG 现场照或上传照，单张 ≤ 5 MB
+                valid_start: { type: string, format: date-time }
+                valid_end: { type: string, format: date-time }
+            encoding:
+              file:
+                contentType: image/jpeg, image/png
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '400': { $ref: '#/components/responses/Err400' }
+        '409':
+          description: 凭证已绑定他人 (9006) 或人脸相似度超阈值 (2008)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /users/{user_id}/credentials/{cred_id}:
+    parameters:
+      - { name: user_id, in: path, required: true, schema: { type: string } }
+      - { name: cred_id, in: path, required: true, schema: { type: integer } }
+    put:
+      tags: [Users]
+      summary: 更新凭证（换卡号 / 改有效期 / 重做人脸 / 轮替 DESFire 密钥）
+      operationId: updateCredential
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateCredentialRequest' }
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: 仅 FACE 重录时使用
+                cred_value: { type: string }
+                valid_start: { type: string, format: date-time }
+                valid_end: { type: string, format: date-time }
+            encoding:
+              file:
+                contentType: image/jpeg, image/png
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '404': { $ref: '#/components/responses/Err404' }
+        '409':
+          description: 卡号已被他人占用 (9006) 或人脸相似度超阈值 (2008)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+    delete:
+      tags: [Users]
+      summary: 撤销凭证（软删除置 REVOKED，保留审计痕迹）
+      operationId: revokeCredential
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '404': { $ref: '#/components/responses/Err404' }
+
+  /users/{user_id}/privacy-export:
+    parameters:
+      - { name: user_id, in: path, required: true, schema: { type: string }, example: EMP-10023 }
+    get:
+      tags: [Users]
+      summary: 导出当事人个资与历史通行明细副本（DSAR）
+      operationId: exportUserPrivacyData
+      description: |
+        一次性导出该人员的**个资副本**与通行明细，供当事人行使查阅权或回应监管问询。
+
+        **导出范围**（`data` 结构见 `PrivacyExportPayload`）：
+        - `user`：`users` 表的身份与联络字段（含 `consent_signed_at`、`biometric_opt_out`）；
+        - `credentials`：凭证**类型/状态/脱敏值**；人脸仅回 SHA-256，卡号按前 6 后 4 掩码，
+          `key_material_enc`、特征本体与 PIN 哈希**永不导出**；
+        - `events`：`from`/`to` 区间内的通行明细（`timestamp`、`door_id`、`direction`、
+          `verify_result`、`cred_type`）；抓拍影像仅给 `snapshot_path` 引用，不内嵌二进制。
+
+        **安全与审计**（与 `POST /privacy/decrypt-requests` 的双钥政策一致）：
+        - 属高危动作，须 `POST /auth/step-up` 并在 Header 带 `X-Step-Up-Token`；
+        - 写 `admin_operation_logs`（`action_type='EXPORT'`, `target_id=<user_id>`），
+          同时落 `privacy_audit_logs`（`target_type='PERSON_ID'`）；
+        - `from`/`to` 省略时默认最近 12 个月，最大跨度 **365 天**（超出回 `400`）；
+        - `format=csv` 时返回 `text/csv` 单文件，字段与 JSON 的 `events` 对齐。
+
+        **不含**：其它人员的任何记录、设备密钥、审计日志本身。
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, csv], default: json }
+          description: json = 结构化 `ApiResponse`；csv = 直接下载 CSV 文本流
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: 通行明细起始（含）；省略则默认 12 个月前 }
+        - { name: to, in: query, schema: { type: string, format: date-time }, description: 通行明细截止（含）；省略则为当前时间 }
+      responses:
+        '200':
+          description: 导出成功（`format` 决定返回 JSON 或 CSV）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PrivacyExportPayload' }
+            text/csv:
+              schema: { type: string }
+        '400':
+          description: 时间区间非法或超过 365 天 (9001)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '403':
+          description: 缺少权限或未携带有效 X-Step-Up-Token
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '404': { $ref: '#/components/responses/Err404' }
+        '409':
+          description: 同一人员已有进行中的导出任务，请稍后重试 (PRIVACY_EXPORT_IN_PROGRESS)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /users/import:
+    post:
+      tags: [Users]
+      summary: 名册批量导入（CSV / XLSX，支持先试跑）
+      operationId: importUsers
+      description: |
+        `dry_run = true` 只校验并返回差异报告，不落库；`dry_run = false` 才实际写入。
+        单次上限 5000 行；`on_conflict = ABORT` 时整批回滚（全有或全无）。
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: CSV（UTF-8 含表头）或 XLSX
+                dry_run: { type: boolean, default: true }
+                on_conflict: { type: string, enum: [ABORT, SKIP, UPDATE], default: ABORT }
+            encoding:
+              file:
+                contentType: text/csv, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+      responses:
+        '200':
+          description: 成功（含逐行结果）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ImportResult' }
+        '400': { $ref: '#/components/responses/Err400' }
+
+  /users/{user_id}/reset-apb:
+    parameters:
+      - { name: user_id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [Users]
+      summary: 重置 APB 在场状态（把人员判定为「场外」）
+      operationId: resetUserApb
+      description: |
+        用于人员因门未关好被卡在场内、无法再次进门的场景。服务端下发 `Config.Update`
+        令相关门点设备端的 APB 快照归零，并写入 `admin_operation_logs`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, example: 工班门未关导致误判在场 }
+                zone_id: { type: integer, nullable: true, description: 省略则重置全部门点的 APB 快照 }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '404': { $ref: '#/components/responses/Err404' }
+
+  /access-schedules:
+    get:
+      tags: [AccessGroups]
+      summary: 查询时段排班列表
+      operationId: listAccessSchedules
+      parameters:
+        - { name: is_active, in: query, schema: { type: boolean } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/AccessSchedule' }
+    post:
+      tags: [AccessGroups]
+      summary: 新增时段排班
+      operationId: createAccessSchedule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateAccessScheduleRequest' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          schedule_id: { type: integer }
+        '400': { $ref: '#/components/responses/Err400' }
+        '409': { $ref: '#/components/responses/Err409' }
+
+  /access-schedules/{schedule_id}:
+    parameters:
+      - { name: schedule_id, in: path, required: true, schema: { type: integer } }
+    put:
+      tags: [AccessGroups]
+      summary: 更新时段排班（带 version 做 OCC；时段槽为全量替换）
+      operationId: updateAccessSchedule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateAccessScheduleRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '409': { $ref: '#/components/responses/Err409' }
+    delete:
+      tags: [AccessGroups]
+      summary: 删除时段排班（仍被权限组引用时回 409）
+      operationId: deleteAccessSchedule
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '404': { $ref: '#/components/responses/Err404' }
+        '409':
+          description: 仍被 door_access_groups 引用 (9006)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /access-groups:
+    get:
+      tags: [AccessGroups]
+      summary: 查询权限组列表
+      operationId: listAccessGroups
+      parameters:
+        - { name: keyword, in: query, schema: { type: string }, description: 组名模糊查询 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/AccessGroup' }
+    post:
+      tags: [AccessGroups]
+      summary: 新增权限组（可一并绑定门点时段与人员）
+      operationId: createAccessGroup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateAccessGroupRequest' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          group_id: { type: integer }
+        '400': { $ref: '#/components/responses/Err400' }
+        '409': { $ref: '#/components/responses/Err409' }
+
+  /access-groups/{group_id}:
+    parameters:
+      - { name: group_id, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [AccessGroups]
+      summary: 取得单个权限组及其门点/人员绑定
+      operationId: getAccessGroup
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/AccessGroup' }
+        '404': { $ref: '#/components/responses/Err404' }
+    put:
+      tags: [AccessGroups]
+      summary: 更新权限组（必须带 version 做 OCC；绑定关系为全量替换）
+      operationId: updateAccessGroup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateAccessGroupRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '409': { $ref: '#/components/responses/Err409' }
+    delete:
+      tags: [AccessGroups]
+      summary: 删除权限组（连带清除人员与门点绑定）
+      operationId: deleteAccessGroup
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '404': { $ref: '#/components/responses/Err404' }
+
+  /doors:
+    get:
+      tags: [Doors]
+      summary: 查询门点列表与在线状态
+      operationId: listDoors
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Door' }
+
+    post:
+      tags: [Doors]
+      summary: 新增门点（登记终端 MAC 与物理拓扑）
+      operationId: createDoor
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateDoorRequest' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          door_id: { type: integer }
+        '400': { $ref: '#/components/responses/Err400' }
+        '409':
+          description: 门点代号或终端 MAC 已被占用 (9006)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /doors/{door_id}:
+    parameters:
+      - { name: door_id, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [Doors]
+      summary: 取得单一门点
+      operationId: getDoor
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Door' }
+        '404': { $ref: '#/components/responses/Err404' }
+    put:
+      tags: [Doors]
+      summary: 更新门点配置（必须带 version 做 OCC）
+      operationId: updateDoor
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateDoorRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '409': { $ref: '#/components/responses/Err409' }
+
+  /doors/{door_id}/action:
+    parameters:
+      - { name: door_id, in: path, required: true, schema: { type: integer } }
+    post:
+      tags: [Doors]
+      summary: 远端门点动作（瞬时开门 / 常开 / 封锁 / 解除保持即常闭）
+      operationId: doorAction
+      description: |
+        统一以 `action` 表达四类动作，与 ICD 下行指令一一对应，并写入 `admin_operation_logs`：
+
+        | action | 下行 MQTT 指令 |
+        | :--- | :--- |
+        | `REMOTE_UNLOCK` | `Door.RemoteUnlock` |
+        | `HOLD_OPEN` | `Door.SetMode { mode: HoldOpen }` |
+        | `LOCKDOWN` | `Door.SetMode { mode: TotalLockdown }` |
+        | `RELEASE_HOLD` | `Door.SetMode { mode: Normal }` |
+
+        `LOCKDOWN`、`HOLD_OPEN` 属高危动作，须先调用 `POST /auth/step-up` 并在 Header 带 `X-Step-Up-Token`。
+        `admin_operation_logs.action_type`：`REMOTE_UNLOCK` 记 `REMOTE_UNLOCK`，其余三者为 `DOOR_MODE`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DoorActionRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '403': { $ref: '#/components/responses/Err403' }
+        '409':
+          description: 设备离线或当前模式不允许该动作 (ERR_DOOR_OFFLINE / 3001)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /devices:
+    get:
+      tags: [Doors]
+      summary: 查询终端设备纳管清单（在线 / 离线 / 告警 / 维护）
+      operationId: listDevices
+      description: |
+        对应 `devices` 表（纳管登记档）。
+      parameters:
+        - { name: device_role, in: query, schema: { type: string, enum: [DOOR_READER, DINING_KIOSK, TURNSTILE, SENSOR, GATEWAY] } }
+        - { name: status, in: query, schema: { type: string, enum: [ONLINE, OFFLINE, ALARM, MAINTENANCE] } }
+        - { name: site_id, in: query, schema: { type: string } }
+        - { name: keyword, in: query, schema: { type: string }, description: MAC 或设备名称模糊查询 }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: page_size, in: query, schema: { type: integer, default: 50, maximum: 200 } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          total: { type: integer }
+                          items:
+                            type: array
+                            items: { $ref: '#/components/schemas/DeviceSummary' }
+        '403': { $ref: '#/components/responses/Err403' }
+
+  /devices/candidates:
+    get:
+      tags: [Doors]
+      summary: 候选设备初始快照 / 刷新列表（读后端候选快取）
+      operationId: listDeviceCandidates
+      description: |
+        **正常流程只读快取、不扫描。** 后端常驻 mDNS browse 持续维护候选快取；
+        本接口返回当前全量快照（`snapshot_at` + `etag`），前端以它作为列表基线，再订阅
+        `GET /devices/candidates/stream` 接收增量。
+
+        - 顺序必须是「先取快照、再订阅 SSE」，否则会漏掉中间变更；
+        - 带 `If-None-Match`（或 `etag` 查询参数）且未变更时回 `304`，不重传；
+        - 需要主动扫描时走排障接口 `POST /devices/candidates/rescan`，不要用本接口触发扫描。
+      parameters:
+        - { name: subnet, in: query, schema: { type: string }, example: 192.168.1.0/24, description: 省略则为服务器所在网段 }
+        - { name: etag, in: query, schema: { type: string }, description: 上次快照的 etag；未变更回 304 }
+        - { name: If-None-Match, in: header, schema: { type: string }, description: 标准 ETag 协商；与 etag 二选一 }
+      responses:
+        '200':
+          description: 成功
+          headers:
+            ETag:
+              schema: { type: string }
+              description: 快照标识，下次可作 If-None-Match
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/DeviceCandidateSnapshot' }
+        '304':
+          description: 快照未变更（etag 命中），无响应体
+        '403': { $ref: '#/components/responses/Err403' }
+
+  /devices/candidates/stream:
+    get:
+      tags: [Doors]
+      summary: 候选设备增量推送（SSE）
+      operationId: streamDeviceCandidates
+      description: |
+        以 Server-Sent Events 推送候选变更，前端无需轮询。
+
+        事件类型（`event:` 字段）：
+        - `candidate_added`：新设备首次被 browse 到；
+        - `candidate_updated`：`ip_address` / `firmware_ver` / `is_registered` / `last_seen_at` 变化；
+        - `candidate_removed`：收到 Goodbye（TTL=0）或超时下线。
+
+        事件窗过期不做补放：服务端回 `410`，客户端重新取全量快照。
+
+        `data:` 为 JSON（结构见 `CandidateEvent`）。断线重连带 `Last-Event-ID` 续传；
+        若 `Last-Event-ID` 已超出事件窗（回 `410`），客户端**重新取快照**，不做补放。
+      parameters:
+        - { name: subnet, in: query, schema: { type: string } }
+        - { name: Last-Event-ID, in: header, schema: { type: string }, description: 上次收到的事件 id，用于续传 }
+      responses:
+        '200':
+          description: SSE 流（持续连接）
+          content:
+            text/event-stream:
+              schema: { type: string }
+              example: |
+                event: candidate_added
+                id: 1024
+                data: {"event_id":"1024","event":"candidate_added","occurred_at":"2026-11-20T08:00:00Z","candidate":{"device_mac":"0080E1020304","is_registered":false,"is_reachable":true,"source":"MDNS","first_seen_at":"2026-11-20T07:59:59Z","last_seen_at":"2026-11-20T08:00:00Z"}}
+        '403': { $ref: '#/components/responses/Err403' }
+        '410':
+          description: 事件窗过期（Last-Event-ID 过旧），客户端应重新取全量快照
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /devices/candidates/rescan:
+    post:
+      tags: [Doors]
+      summary: 主动补扫（排障专用，非正常流程）
+      operationId: rescanDeviceCandidates
+      description: |
+        **仅用于排障**：列表长时间不更新、怀疑组播被 IGMP snooping 拦截、设备未按规范广告时使用。
+        正常发现依赖常驻 browse，不需要调用本接口。
+
+        - 有明确时长上限，结果并入候选快取；
+        - `arp=true` 时额外做同网段 ARP，仅补位址线索；**ARP 取不到 TXT（uid/fw/claim），不能作为认领依据**；
+        - 每次调用写审计（`admin_operation_logs`）。
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeviceRescanRequest' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/DeviceRescanResult' }
+        '403': { $ref: '#/components/responses/Err403' }
+        '429': { $ref: '#/components/responses/Err429' }
+
+  /devices/{device_mac}/claim:
+    parameters:
+      - { name: device_mac, in: path, required: true, schema: { type: string }, example: '0080E1020304' }
+    post:
+      tags: [Doors]
+      summary: 认领新设备并建档（动态 PIN 校验 + 写 devices/doors）
+      operationId: claimDevice
+      description: |
+        **认领 = 把「探索到但尚未登记」的设备正式纳管**，本端点在一个事务内完成：
+
+        1. 校验 6 位动态 PIN——**PIN 由端侧自行产生并显示**（默认 5 分钟刷新），
+           服务器不签发、不下发；比对的是设备**最近一次长轮询上报**的 PIN，
+           且该次上报须在 **60 秒内**（超窗回 `409 PIN_STALE`）；
+        2. 二次校验 mDNS TXT 的 `uid` 与设备证书 URI SAN 的 `device_uid` 一致，防伪造广播冒领；
+        3. 写 `devices`（设备本体，`status` 初始为 `OFFLINE`）；
+        4. `device_role = DOOR_READER` 时，同事务写 `doors`（门点拓扑）。
+
+        建档后本接口**同时完成下发**：把 `APPROVED`（固定 IP + 服务器地址 + `claim_id`）
+        放进该设备挂起中的 `POST /provision/claim` 长轮询，设备在同一请求上立即拿到设定，
+        再回 `POST /provision/claim/ack`（写 Flash 结果）。
+
+        - `static_ip` 省略：仅建档，设备保留 DHCP 与 mDNS 广播；
+        - `static_ip` 给定：`provision_status = QUEUED`，回应内容以 `APPROVED` 形式经长轮询送达；
+          设备 ACK 后重启，改以固定 IP 连 8883 并**关闭 mDNS 广播**，最终结果由 `/status` 心跳体现。
+          本接口本身不等待设备重启。
+
+        设备侧若当前不在长轮询，`APPROVED` 会保留至设备下一轮取走（见 `matches` 与 `expires_at`）。
+
+        现场流程见 `Tech-POC/Business/5T18设备入网注册流程.md` §4.4 / §4.5。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClaimDeviceRequest' }
+      responses:
+        '200':
+          description: 认领成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ClaimDeviceResult' }
+        '400':
+          description: PIN 格式非法或已过期 (9001 / ERR_CLAIM_PIN_INVALID)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '403': { $ref: '#/components/responses/Err403' }
+        '404':
+          description: device_mac 不在最近一次探索候选内 (9005)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '409':
+          description: |
+            设备已认领或门点名/MAC 已被占用 (9006)、
+            TXT uid 与设备证书不一致 (ERR_DEVICE_UID_MISMATCH)、
+            设备离线无法下发固化 (ERR_DEVICE_OFFLINE)、
+            PIN 已过期或与设备最近 60 秒内上报值不符 (PIN_STALE)、
+            设备不处于 `PENDING_CLAIM` (NOT_PENDING)、
+            `static_ip` 与其他设备冲突 (IP_CONFLICT)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /devices/{device_mac}/diagnose:
+    parameters:
+      - { name: device_mac, in: path, required: true, schema: { type: string }, example: '0080E1020304' }
+    post:
+      tags: [Doors]
+      summary: 设备连通性与硬件自检（Ping / MQTT 往返 / 继电器 / 读头）
+      operationId: diagnoseDevice
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                checks:
+                  type: array
+                  description: 省略则执行全部可用项
+                  items:
+                    type: string
+                    enum: [PING, MQTT_ROUNDTRIP, RELAY_PULSE, READER_LOOPBACK, FIRMWARE_INFO]
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/DiagnoseResult' }
+        '404': { $ref: '#/components/responses/Err404' }
+        '409':
+          description: 设备离线，无法执行远端自检 (ERR_DOOR_OFFLINE)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /devices/{device_mac}/fota:
+    parameters:
+      - { name: device_mac, in: path, required: true, schema: { type: string }, example: '0080E1020304' }
+    post:
+      tags: [Doors]
+      summary: 下发固件升级任务（A/B 双区，ECDSA P-256 验签）
+      operationId: createFotaJob
+      description: |
+        服务端组装 ICD §10 的 `FotaCommand`，经 `/ms5t18/{mac}/cmd` 下发：
+        `fota_id`、`target_firmware_version`、`target_partition`、`download_url`、`sha256`、`signature_ecdsa_p256`。
+
+        - 升级期间门禁持续运作，成功后重启约 1.5 秒；
+        - 验签失败或断电 → 自动回滚至原分区（**坏包永不进 Flash**），任务置 `ROLLED_BACK`；
+        - 设备离线无法下发回 409 `ERR_DEVICE_OFFLINE`；
+        - 目标版本低于 `devices.firmware_ver` 且 `allow_downgrade = false` 时回 400。
+
+        固件「是否需先升级才能纳管」可由 mDNS TXT 的 `fw` 在发现阶段判断（ICD §1.1）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FotaRequest' }
+      responses:
+        '200':
+          description: 任务已建立（异步执行）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/FotaJob' }
+        '400':
+          description: 版本号格式非法或拒绝降级 (9001)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '403': { $ref: '#/components/responses/Err403' }
+        '404': { $ref: '#/components/responses/Err404' }
+        '409':
+          description: 设备离线，无法下发升级指令 (ERR_DEVICE_OFFLINE)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+    get:
+      tags: [Doors]
+      summary: 查询固件升级任务进度
+      operationId: getFotaJob
+      parameters:
+        - name: fota_id
+          in: query
+          schema: { type: string }
+          description: 省略则返回该设备最近一笔任务
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/FotaJob' }
+        '403': { $ref: '#/components/responses/Err403' }
+        '404': { $ref: '#/components/responses/Err404' }
+
+  /devices/{device_mac}/security-policy:
+    parameters:
+      - { name: device_mac, in: path, required: true, schema: { type: string }, example: '0080E1020304' }
+    put:
+      tags: [Doors]
+      summary: 配置设备防拆联动策略与实体 Reset 键锁定
+      operationId: updateDeviceSecurityPolicy
+      description: |
+        写 `devices.tamper_action` / `devices.reset_lock_enabled`，只影响**本设备**：
+
+        | 字段 | 列 | 取值 |
+        | :--- | :--- | :--- |
+        | `tamper_action` | `devices.tamper_action` | `LOCK_DOOR`：锁门并保留 Flash 证据；`ZEROIZE`：额外加密擦除特征区，设备回到**未认领**状态 |
+        | `reset_lock_enabled` | `devices.reset_lock_enabled` | `true`：实体 Reset 长按仅重启、不清除资料；`false`：长按可恢复出厂 |
+
+        **与全局默认的关系**：`/security/policy` 的 `security_default_tamper_action` /
+        `security_reset_lock_enabled` 只在**认领时**写入设备；本端点写入后即与该默认解耦，
+        日后修改全局默认不会改动已配置设备。
+
+        - 两个字段均可省略，未提供者保持现值，但**至少提供一个**（`minProperties: 1`）；
+        - `tamper_action = ZEROIZE` 属高危动作，须先 `POST /auth/step-up` 并在 Header 带 `X-Step-Up-Token`；
+        - 设备离线时无法下发，回 `409 ERR_DEVICE_OFFLINE`（配置值仍会落库，下次上线时下发）；
+        - 写入 `admin_operation_logs`（`target_module='DOORS'`, `target_id=<device_mac>`）。
+
+        下发通道：ICD §8 目前没有专用的「设置防拆策略」指令，当前实现随设备认领/配置通道写入端侧 Flash；
+        若后续要在运行期热更新，需在 ICD §8 增补下行指令。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                tamper_action:
+                  type: string
+                  enum: [LOCK_DOOR, ZEROIZE]
+                reset_lock_enabled:
+                  type: boolean
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '400': { $ref: '#/components/responses/Err400' }
+        '403': { $ref: '#/components/responses/Err403' }
+        '404': { $ref: '#/components/responses/Err404' }
+        '409':
+          description: 设备离线，配置已落库但尚未下发 (ERR_DEVICE_OFFLINE)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /devices/{device_mac}/revoke-cert:
+    parameters:
+      - { name: device_mac, in: path, required: true, schema: { type: string }, example: '0080E1020304' }
+    post:
+      tags: [Doors]
+      summary: 设备失窃或遭实体破坏时吊销其 mTLS 证书
+      operationId: revokeDeviceCertificate
+      description: |
+        立即吊销该设备的 mTLS 证书：
+
+        1. 写 `devices.cert_revoked = 1`、`devices.cert_revoked_at = now()`；
+        2. MQTT Broker 断开该设备当前连接，并在鉴权阶段拒绝其重连；
+        3. 加入**离线 CRL 增量队列**——门禁网为气隙 LAN，不用 OCSP，端侧靠每日 CRL 增量（≤2KB）更新，
+           因此对**其它设备的点对点信任**要到下一次增量才生效（服务器侧拒绝是即时的）；
+        4. 写 `admin_operation_logs`（`target_module='DEVICES'`, `action_type='UPDATE'`）。
+
+        **重要**：设备重新认领或换发证书时，必须把 `cert_revoked` 置回 `0` 并清空 `cert_revoked_at`，
+        否则新证书同样会被拒绝。
+
+        与 `/devices/{device_mac}/secure-wipe` 的区别：本端点只吊销身份，不销毁设备上的特征与密钥。
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                revoke_reason:
+                  type: string
+                  enum: [LOST, STOLEN, TAMPER, DECOMMISSION, REPLACED]
+                  default: LOST
+                note: { type: string, maxLength: 256 }
+      responses:
+        '200':
+          description: 已吊销并断开连接
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          device_mac: { type: string, example: '0080E1020304' }
+                          cert_revoked_at: { type: string, format: date-time }
+                          disconnected: { type: boolean, description: 是否成功切断了当前 MQTT 连接 }
+                          crl_queued: { type: boolean, description: 是否已加入下一次 CRL 增量 }
+        '400': { $ref: '#/components/responses/Err400' }
+        '403': { $ref: '#/components/responses/Err403' }
+        '404': { $ref: '#/components/responses/Err404' }
+        '409':
+          description: 该设备证书已是吊销状态 (ALREADY_REVOKED)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /devices/batch-claim-qr:
+    post:
+      tags: [Devices]
+      summary: 产生限时限额的批次装机认领 QR Payload（`MSI1|C|`）
+      operationId: createBatchClaimQR
+      description: |
+        生成 ICD §8.7 `MSI1|C|...` 形式的 QR 字符串，供**跨 VLAN / mDNS 不可用**的现场批次装机使用：
+
+        ```text
+        MSI1|C|<host:port>|<ca_fp_hex>|<batch_token>|<exp_unix_s>
+        ```
+
+        - 明文 `batch_token` **只在本响应返回一次**，服务器只存 SHA-256（`batch_claim_tokens.token_hash`）；
+        - `max_devices` 为本次配额，设备每次经 `POST /provision/claim`（`claim_method=QR_BATCH`）
+          认领时**原子扣减**；用尽或过期后令牌立即失效；
+        - `zone_label` 仅用于运维识别与审计，不参与鉴权；
+        - QR 内含服务器地址与令牌，**不应长期张贴**，前端应显示倒计时并在用后立即刷新/作废；
+        - 属高危动作（一次可纳管多台设备），须 `POST /auth/step-up` 并带 `X-Step-Up-Token`；
+        - 写 `admin_operation_logs`（`target_module='DEVICES'`, `action_type='CREATE'`）。
+
+        与 mDNS 认领的关系：两条通道**并存**，同网段仍默认走「mDNS 发现 + 设备屏幕动态 PIN」。
+        详见 `Tech-POC/mDNS/MS-5T18_mDNS設備發現與認領銜接流程.md` §11。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttl_minutes:
+                  type: integer
+                  default: 30
+                  minimum: 1
+                  maximum: 120
+                  description: 令牌有效期（分钟）
+                max_devices:
+                  type: integer
+                  default: 50
+                  minimum: 1
+                  maximum: 500
+                  description: 本次允许认领的设备数上限
+                zone_label:
+                  type: string
+                  maxLength: 32
+                  example: A棟1F
+                  description: 现场分区标签，仅用于识别与审计
+      responses:
+        '200':
+          description: 生成成功（明文令牌只返回这一次）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          token_id: { type: integer }
+                          qr_payload:
+                            type: string
+                            example: 'MSI1|C|10.10.1.50:8443|a1b2c3d4|9f8e7d6c|1764054000'
+                            description: 供前端直接绘制二维码的完整字符串（长度 < 106 B）
+                          expires_at: { type: string, format: date-time }
+                          max_devices: { type: integer, example: 50 }
+                          zone_label: { type: string, nullable: true }
+        '400': { $ref: '#/components/responses/Err400' }
+        '403':
+          description: 缺少权限或未携带有效 X-Step-Up-Token
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /devices/{device_mac}/maintenance-qr:
+    parameters:
+      - { name: device_mac, in: path, required: true, schema: { type: string }, example: '0080E1020304' }
+    post:
+      tags: [Devices]
+      summary: 产生绑定单机 MAC 的离线维修／调试／导出 Log 授权 QR（`MSI1|M|`）
+      operationId: createDeviceMaintenanceQR
+      description: |
+        生成 ICD §8.7 `MSI1|M|...` 形式的 QR 字符串，供**断网现场**检修使用：
+
+        ```text
+        MSI1|M|<mac_12hex>|<scope>|<exp_unix_s>|<sig_b64url>
+        ```
+
+        - `scope`：`MAINT`（维护模式）、`DEBUG`（调试）、`LOG`（加密导出运行日志）；
+        - 设备以离线方式验证：后台公钥验签 + RTC 未过期 + MAC 与本机一致，**不需要联网**；
+        - 签名算法 ECDSA P-256，base64url 编码后整串约 123 B，需 QR **V6-L** 以上；
+        - 本格式不含 nonce，**有效期内可重复使用**；如现场要求一次性授权，需升级格式（见 ICD §8.7）；
+        - 写 `admin_operation_logs`（`target_module='DEVICES'`, `action_type='UPDATE'`）；
+        - 与在线维护视窗（`POST /doors/{door_id}/maintenance`）互补：本端点用于设备断网时的本地授权。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scope]
+              properties:
+                scope:
+                  type: string
+                  enum: [MAINT, DEBUG, LOG]
+                  description: 与 ICD §8.7 的 `<scope:MAINT|DEBUG|LOG>` 一致
+                ttl_minutes:
+                  type: integer
+                  default: 30
+                  minimum: 1
+                  maximum: 60
+      responses:
+        '200':
+          description: 生成成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          device_mac: { type: string, example: '0080E1020304' }
+                          scope: { type: string, enum: [MAINT, DEBUG, LOG] }
+                          qr_payload:
+                            type: string
+                            example: 'MSI1|M|0080E1020304|LOG|1764054000|ecdsa_sig_b64url'
+                          expires_at: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/Err400' }
+        '403': { $ref: '#/components/responses/Err403' }
+        '404': { $ref: '#/components/responses/Err404' }
+
+  /provision/claim:
+    post:
+      tags: [Provision]
+      security: []
+      summary: 设备认领长轮询（HTTPS Long Polling，单次挂住 ≤ 25 s）
+      operationId: provisionClaim
+      description: |
+        **设备侧唯一入站通道。** 设备在 `PENDING_CLAIM` 状态每 25 秒发一次本请求，
+        服务器若此刻没有可交付的设定，就挂住到 25 秒才回 `pending`；一旦管理员完成
+        `POST /devices/{device_mac}/claim`，立即在同一请求上回 `approved` 并带上固化设定。
+
+        为什么用长轮询：设备**不开放任何入站端口**（不允许被拨入），而认领结果与固定 IP
+        必须由服务器「推」给设备；长轮询让设备主动出站、服务器在同一 TCP 连接上回应，
+        既不需要设备开埠，也不需要额外消息通道。
+
+        规制：
+        - 认证：**mTLS**（设备证书 URI SAN = `device_uid`），不使用 Bearer；`security: []`；
+        - 挂住上限 25 s（可配置），超时回 `state=pending`，设备立即发起下一轮，无退避；
+        - 每轮刷新候选 `last_seen_at` 与 PIN 新鲜度基准（服务器只保留最新一份 PIN）；
+        - 幂等：`nonce` + `claim_id` 去重；已 `approved` 未 ACK 时重复轮询**仍回同一份 `approved`**；
+        - 同一 MAC 只允许一个挂起 waiter，新请求顶替旧请求（旧请求回 `pending`）；
+        - 网络中断即重连重发，不视为失败。
+
+        响应为 `state` 判别式联合：`pending` / `approved` / `denied`，见 `ProvisionClaimResult`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProvisionClaimRequest' }
+      responses:
+        '200':
+          description: 正常回应三种状态之一 pending / approved / denied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProvisionClaimResult' }
+        '204':
+          description: 挂住超时且无内容可回（等价于 pending；设备应立即可发起下一轮）
+        '400':
+          description: 报文非法（缺 `mac` / `uid` / `nonce`，或 `claim_method=MDNS_PIN` 缺 `pin` / `claim_method=QR_BATCH` 缺 `batch_token`）(9001)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '401':
+          description: mTLS 证书缺失或与 `uid` 不符 (ERR_DEVICE_UID_MISMATCH)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '409':
+          description: 设备已 `CLAIMED`（应改连 8883）或 `static_ip` 冲突 (ALREADY_CLAIMED / IP_CONFLICT)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '429':
+          description: waiter 达上限或轮询过频 (9004)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+      x-long-poll:
+        maxHoldSeconds: 25
+        defaultResponseState: pending
+        idempotency: [claim_id, nonce]
+        replacePolicy: new-request-replaces-old-waiter
+
+  /provision/claim/ack:
+    post:
+      tags: [Provision]
+      security: []
+      summary: 固化回执（设备写 Flash 结果回执，幂等）
+      operationId: provisionClaimAck
+      description: |
+        设备收到 `approved` 后写 Flash：成功则 `result=ok` → 重启 → 以固定 IP 连 8883 并停播 mDNS；
+        失败则 `result=failed` 并**保留 DHCP**（不切 IP，设备仍可被再次认领）。
+
+        - 幂等：同一 `claim_id` 重送一律回 `200`，服务器以 `claim_id` 去重；
+        - ACK 前可重复收到同一份 `approved`；ACK 后进入 `ACKED`，不再下发；
+        - 超过 `expires_at` 未 ACK → `EXPIRED`，需管理员重新认领。
+
+        下发状态机：`PENDING` → `APPROVED` → `DELIVERED` → `ACKED`（异常分支 `DENIED` / `EXPIRED`）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProvisionClaimAckRequest' }
+      responses:
+        '200':
+          description: 回执已记录（幂等，重复提交同为 200）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ProvisionClaimAckResult' }
+        '400':
+          description: 报文非法 (9001)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '401':
+          description: mTLS 证书缺失或与 `uid` 不符
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '404':
+          description: '`claim_id` 不存在或不属于该设备 (9005)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /monitor/doors/summary:
+    get:
+      tags: [Monitor]
+      summary: 取得全部门点状态摘要（中控台首屏与断线重连校准用）
+      operationId: getDoorSummary
+      description: |
+        `lock_state`、`alarm_level` 取自设备最近一次 MQTT 状态上报，并非 `doors` 表静态字段；
+        服务端不落库，仅做内存缓存（默认 5 秒 TTL）。`status` 与 `lock_mode` 则取自持久化数据
+        （`devices.status` / `doors.lock_mode`），页面重载或管理员换手后仍可正确还原门点管制模式。
+      parameters:
+        - { name: site_id, in: query, schema: { type: string }, example: FAC-VN01 }
+        - { name: zone_id, in: query, schema: { type: integer } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/DoorSummary' }
+
+  /ws/live-events:
+    get:
+      tags: [Monitor]
+      summary: WebSocket 实时推播（通行事件 / 门点状态 / 在线编辑感知）
+      operationId: connectLiveEvents
+      description: |
+        **协议升级**：HTTP `101 Switching Protocols`，子协议 `ms5t18.v1`。
+        与 REST 共用 `/api/v1` 前缀；JWT 可置于 `Sec-WebSocket-Protocol`，浏览器无法自定义 Header 时改用 `?token=`。
+
+        服务端下行帧一律为 `LiveEvent` 封装，`type` 区分消息类别，客户端无需轮询。
+        断线后指数退避重连，重连成功须回调 `GET /monitor/doors/summary` 校准全门点状态。
+
+        心跳：客户端每 30 秒发送 `{"type":"PING"}`，服务端回 `PONG`；90 秒无心跳由服务端断开。
+      parameters:
+        - { name: token, in: query, schema: { type: string }, description: 无 Header 能力时的 JWT 替代方案 }
+        - { name: topics, in: query, schema: { type: string }, description: "逗号分隔订阅集，默认 events,doors,presence" }
+      responses:
+        '101':
+          description: 协议升级成功，此后按 `LiveEvent` 帧通信
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LiveEvent' }
+        '401': { $ref: '#/components/responses/Err401' }
+
+  /search:
+    get:
+      tags: [Monitor]
+      summary: 全局搜索（工号 / 姓名 / 卡号 / 门点 / 终端 MAC）
+      operationId: globalSearch
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string }, description: 关键词，长度不得小于 2 }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 50 } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/SearchHit' }
+        '400': { $ref: '#/components/responses/Err400' }
+
+  /events:
+    get:
+      tags: [Events]
+      summary: 分页查询通行事件
+      operationId: listEvents
+      parameters:
+        - { name: door_id, in: query, schema: { type: integer } }
+        - { name: user_id, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: UTC ISO 8601 }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: verify_result, in: query, schema: { $ref: '#/components/schemas/VerifyResult' } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: page_size, in: query, schema: { type: integer, default: 50, maximum: 500 } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          total: { type: integer }
+                          items:
+                            type: array
+                            items: { $ref: '#/components/schemas/AccessEvent' }
+
+  /sync/status:
+    get:
+      tags: [Sync]
+      summary: 取得名册版本与各设备同步进度
+      operationId: getSyncStatus
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          current_version: { type: integer, example: 1045 }
+                          devices:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                device_mac: { type: string, example: '0080E1020304' }
+                                synced_version: { type: integer }
+                                last_sync_at: { type: string, format: date-time, nullable: true }
+
+  /sync/trigger:
+    post:
+      tags: [Sync]
+      summary: 主动下发增量同步通知
+      operationId: triggerSync
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                device_mac: { type: string, description: 省略则对全部设备广播 }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+
+  /devices/{device_mac}/sync-delta:
+    parameters:
+      - { name: device_mac, in: path, required: true, schema: { type: string }, example: '0080E1020304' }
+    get:
+      tags: [Sync]
+      summary: 端侧断点续传增量名册（人员 + 凭证特征 + 权限）
+      operationId: getDeviceSyncDelta
+      description: |
+        设备离线重连后携带 `since`（上次成功落盘的名册版本号），后端只下发差量，
+        避免 300 门全量重推 2048B 人脸特征轰炸网络（ICD §6 Version-based Delta Sync）。
+
+        - `since = 0` 视为首次全量；
+        - 差量来源为 `sync_versions`（`USER` / `CREDENTIAL` / `PRIVILEGE`），`DELETE` 亦须下发，走 `revoked`；
+        - `has_more = true` 表示还有后续分页，设备逐包 ACK 后**才**把 `current_version` 持久化为下次 `since`；
+        - 设备端 `since` 超前于服务端当前版本（换机、回滚）回 409，须以 `since = 0` 重新全量。
+      parameters:
+        - { name: since, in: query, required: true, schema: { type: integer, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, default: 500, maximum: 2000 }, description: 单包最大变更笔数 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          current_version: { type: integer, example: 1045 }
+                          has_more: { type: boolean }
+                          users:
+                            type: array
+                            items: { $ref: '#/components/schemas/UserSummary' }
+                          credentials:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                cred_id: { type: integer }
+                                user_id: { type: string }
+                                cred_type: { $ref: '#/components/schemas/CredType' }
+                                cred_value: { type: string, description: 卡号 / 车牌 / 特征 SHA-256；人脸不回传明文 }
+                                feature_blob: { type: string, format: byte, nullable: true, description: 人脸 2048B 特征密文（Base64），以 key_version 对应密钥解密 }
+                                key_version: { type: integer, nullable: true }
+                                valid_start: { type: string, format: date-time, nullable: true }
+                                valid_end: { type: string, format: date-time, nullable: true }
+                          privileges:
+                            type: array
+                            description: 权限组绑定差量（sync_versions.entity_type = PRIVILEGE）
+                            items:
+                              type: object
+                              properties:
+                                user_id: { type: string }
+                                group_id: { type: integer }
+                                action: { type: string, enum: [UPSERT, DELETE] }
+                          revoked:
+                            type: array
+                            description: 已撤销实体，设备须从本地白名单移除
+                            items:
+                              type: object
+                              properties:
+                                entity_type: { type: string, enum: [USER, CREDENTIAL, PRIVILEGE] }
+                                entity_id: { type: string }
+        '400': { $ref: '#/components/responses/Err400' }
+        '403': { $ref: '#/components/responses/Err403' }
+        '404': { $ref: '#/components/responses/Err404' }
+        '409':
+          description: 设备端 since 超前于服务端当前版本，须以 since = 0 重新全量
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /attendance/daily:
+    get:
+      tags: [Attendance]
+      summary: 查询指定工作日的出勤预聚合
+      operationId: getDailyAttendance
+      parameters:
+        - { name: work_date, in: query, required: true, schema: { type: string, format: date }, example: '2026-11-04' }
+        - { name: dept_id, in: query, schema: { type: integer } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/AttendanceSummary' }
+
+  /attendance/adjustments:
+    post:
+      tags: [Attendance]
+      summary: HR 出勤补单（写入审计日志）
+      operationId: adjustAttendance
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, work_date, field, new_value, reason]
+              properties:
+                user_id: { type: string }
+                work_date: { type: string, format: date }
+                field: { type: string, enum: [first_in_time, last_out_time, attendance_status] }
+                new_value: { type: string }
+                reason: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '400': { $ref: '#/components/responses/Err400' }
+
+  /attendance/export:
+    get:
+      tags: [Attendance]
+      summary: 导出标准 Excel 考勤报表（二进制流）
+      operationId: exportAttendance
+      parameters:
+        - { name: start_date, in: query, required: true, schema: { type: string, format: date }, example: '2026-10-01' }
+        - { name: end_date, in: query, required: true, schema: { type: string, format: date }, example: '2026-10-31' }
+        - { name: dept_id, in: query, schema: { type: integer } }
+      responses:
+        '200':
+          description: XLSX 二进制流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+        '403': { $ref: '#/components/responses/Err403' }
+
+  /visitors/invitations:
+    get:
+      tags: [Parking]
+      summary: 查询访客预约
+      operationId: listInvitations
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [PENDING, CHECKED_IN, CHECKED_OUT, NO_SHOW] } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/VisitorInvitation' }
+    post:
+      tags: [Parking]
+      summary: 创建访客邀请单（可原子锁定车位）
+      operationId: createInvitation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateInvitationRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '409': { $ref: '#/components/responses/Err409' }
+
+  /visitors/invitations/{invitation_id}/reissue:
+    parameters:
+      - { name: invitation_id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [Parking]
+      summary: 重发访客 QR 通行凭证（原 QR 立即失效）
+      operationId: reissueInvitation
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                extend_minutes: { type: integer, default: 0, description: 顺延有效期的分钟数，0 表示不延长 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          invitation_id: { type: string }
+                          qr_token: { type: string, description: 新 QR 明文仅本次回传 }
+                          valid_end: { type: string, format: date-time }
+        '404': { $ref: '#/components/responses/Err404' }
+
+  /parking/lots:
+    get:
+      tags: [Parking]
+      summary: 取得停车场实时车位状态
+      operationId: listParkingLots
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ParkingLot' }
+
+  /arbitration/disputes:
+    get:
+      tags: [Arbitration]
+      summary: 查询争议工单
+      operationId: listDisputes
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [PENDING, APPROVED, REJECTED] } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/DisputeTicket' }
+    post:
+      tags: [Arbitration]
+      summary: 员工发起争议申诉
+      operationId: createDispute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_type, reference_id, dispute_reason]
+              properties:
+                target_type: { type: string, enum: [DINING, ATTENDANCE, PARKING] }
+                reference_id: { type: string }
+                dispute_reason: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+
+  /arbitration/disputes/{ticket_id}/approve:
+    parameters:
+      - { name: ticket_id, in: path, required: true, schema: { type: string }, example: DISP-20261104-001 }
+    post:
+      tags: [Arbitration]
+      summary: 审批批准并原路冲销
+      operationId: approveDispute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refund_unit, refund_amount, arbitration_notes]
+              properties:
+                refund_unit: { $ref: '#/components/schemas/RefundUnit' }
+                refund_amount: { type: number, format: double }
+                arbitration_notes: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '409': { $ref: '#/components/responses/Err409' }
+
+  /arbitration/biometric-pairs:
+    get:
+      tags: [Arbitration]
+      summary: 查询双胞胎 / 高度相似对象
+      operationId: listBiometricPairs
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            user_id_a: { type: string }
+                            user_id_b: { type: string }
+                            similarity_score: { type: number, format: double }
+                            relationship_type: { type: string, enum: [TWINS, LOOKALIKE, FAMILY] }
+                            enforce_mfa: { type: boolean }
+
+  /system/backup:
+    get:
+      tags: [System]
+      summary: 下载冷备份 acs.db（先 WAL checkpoint 再流式传输）
+      operationId: downloadBackup
+      description: |
+        传输前执行 `PRAGMA wal_checkpoint(TRUNCATE)`，确保交付的 `.db` 含全部已提交数据且不依赖 `-wal` / `-shm`。
+        省略 `file_name` 则打包当前库为即时快照，文件名 `acs_backup_<yyyyMMddHHmmss>.db`。
+      parameters:
+        - { name: file_name, in: query, schema: { type: string }, example: acs_backup_20261104.db }
+      responses:
+        '200':
+          description: SQLite 数据库二进制流
+          content:
+            application/x-sqlite3:
+              schema: { type: string, format: binary }
+        '403': { $ref: '#/components/responses/Err403' }
+        '404': { $ref: '#/components/responses/Err404' }
+    post:
+      tags: [System]
+      summary: 触发一次 acs.db 热备份
+      operationId: createBackup
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          file_name: { type: string, example: acs_backup_20261104.db }
+                          size_bytes: { type: integer }
+
+  /system/status:
+    get:
+      tags: [System]
+      summary: 本机服务状态与 SQLite WAL 健全度
+      operationId: getSystemStatus
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/SystemStatus' }
+
+  /system/checkpoint:
+    post:
+      tags: [System]
+      summary: 手动执行 WAL checkpoint 释放空间
+      operationId: runCheckpoint
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: { type: string, enum: [PASSIVE, FULL, RESTART, TRUNCATE], default: TRUNCATE }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          wal_size_bytes_before: { type: integer }
+                          wal_size_bytes_after: { type: integer }
+        '403': { $ref: '#/components/responses/Err403' }
+
+  /system/restore:
+    post:
+      tags: [System]
+      summary: 从备份文件还原数据库（高危，需 step-up）
+      operationId: restoreDatabase
+      description: |
+        上传 `.db` 后先校验 `PRAGMA integrity_check` 与 `schema_migrations` 版本，
+        通过才停服替换，并在替换前自动生成 `acs_backup_pre_restore_<时间戳>.db`。
+        还原成功后服务自动重启，客户端须重连。
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, confirm_token]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: '备份文件名，形如 acs_backup_20261104.db'
+                confirm_token:
+                  type: string
+                  description: 由 `POST /auth/step-up`（`target_action = RESTORE_DB`）取得
+                dry_run: { type: boolean, default: true, description: 'true 只做校验不替换' }
+            encoding:
+              file:
+                contentType: application/x-sqlite3
+      responses:
+        '200':
+          description: 成功（`dry_run` 时回校验结果）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/RestoreResult' }
+        '400':
+          description: 校验失败（完整性错误或 schema 版本不兼容）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '403': { $ref: '#/components/responses/Err403' }
+
+  /system/modules:
+    get:
+      tags: [System]
+      summary: 查询模块启用状态
+      operationId: listModules
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            module_code: { type: string, example: CORE_ACCESS }
+                            is_enabled: { type: boolean }
+                            license_required: { type: boolean }
+    put:
+      tags: [System]
+      summary: 启停模块
+      operationId: updateModules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [module_code, is_enabled]
+              properties:
+                module_code: { type: string }
+                is_enabled: { type: boolean }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+
+  /admin/roles:
+    get:
+      tags: [Security]
+      summary: 查询后台角色清单与权限码矩阵
+      operationId: listAdminRoles
+      description: |
+        角色与权限码为**封闭值域**，唯一清单以 `schema.sql` 的 `admin_roles` 种子数据为准。
+        前端渲染角色下拉与权限勾选矩阵必须取自本接口，不得自创权限码（见《后台多管理员分级权限规范》§2.1）。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/AdminRole' }
+        '403': { $ref: '#/components/responses/Err403' }
+
+  /admin/users:
+    get:
+      tags: [Security]
+      summary: 查询后台管理员账号
+      operationId: listAdminUsers
+      parameters:
+        - { name: keyword, in: query, schema: { type: string } }
+        - { name: is_active, in: query, schema: { type: boolean } }
+        - { name: role_code, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/AdminUserSummary' }
+        '403': { $ref: '#/components/responses/Err403' }
+    post:
+      tags: [Security]
+      summary: 新增管理员账号（外部厂商须强制填 expires_at）
+      operationId: createAdminUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateAdminUserRequest' }
+      responses:
+        '200':
+          description: 成功（回传一次性临时密码）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          admin_id: { type: integer }
+                          temporary_password:
+                            type: string
+                            description: 明文仅本次回传，首次登录强制修改
+        '400': { $ref: '#/components/responses/Err400' }
+        '409': { $ref: '#/components/responses/Err409' }
+
+  /admin/users/{admin_id}:
+    parameters:
+      - { name: admin_id, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [Security]
+      summary: 取得管理员详情（含角色与数据范围）
+      operationId: getAdminUser
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/AdminUserDetail' }
+        '404': { $ref: '#/components/responses/Err404' }
+    put:
+      tags: [Security]
+      summary: 更新管理员（角色 / 数据范围 / 展延期限；带 session_version 做 OCC）
+      operationId: updateAdminUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateAdminUserRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '409': { $ref: '#/components/responses/Err409' }
+    delete:
+      tags: [Security]
+      summary: 停用管理员账号（is_active = 0 并递增 session_version）
+      operationId: disableAdminUser
+      description: 账号不做物理删除，保留审计链；停用后既有 JWT 立即失效。
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '404': { $ref: '#/components/responses/Err404' }
+
+  /admin/users/{admin_id}/reset-password:
+    parameters:
+      - { name: admin_id, in: path, required: true, schema: { type: integer } }
+    post:
+      tags: [Security]
+      summary: 超管重置他人密码（回传一次性临时密码）
+      operationId: resetAdminPassword
+      description: 需 `ADMIN_USER_WRITE` + `X-Step-Up-Token`；成功后写入 `admin_password_history` 并强制下次登录改密。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          temporary_password: { type: string }
+                          must_change_password: { type: boolean, example: true }
+        '403': { $ref: '#/components/responses/Err403' }
+        '404': { $ref: '#/components/responses/Err404' }
+
+  /admin/audit-logs:
+    get:
+      tags: [Security]
+      summary: 分页查询管理员操作审计日志（不可篡改审计链）
+      operationId: listAdminAuditLogs
+      description: |
+        对应 `admin_operation_logs`：只增不改不删，`before_state` / `after_state` 为操作快照
+        （密码、人脸特征等敏感值一律脱敏）。主库仅保留 180 天，更早数据在 `acs_archive_YYYY.db`，
+        跨期查询须显式给出 `from` / `to`。
+      parameters:
+        - { name: admin_id, in: query, schema: { type: integer } }
+        - { name: action_type, in: query, schema: { type: string, enum: [CREATE, UPDATE, DELETE, REMOTE_UNLOCK, DOOR_MODE, EXPORT, PWD_CHANGE, LOCKOUT] } }
+        - { name: target_module, in: query, schema: { type: string, enum: [USERS, DOORS, SCHEDULES, PERMISSIONS, SECURITY_POLICY] } }
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: 起始时间（含） }
+        - { name: to, in: query, schema: { type: string, format: date-time }, description: 结束时间（不含） }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: page_size, in: query, schema: { type: integer, default: 50, maximum: 200 } }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          total: { type: integer }
+                          items:
+                            type: array
+                            items: { $ref: '#/components/schemas/AuditLogEntry' }
+        '403': { $ref: '#/components/responses/Err403' }
+
+  /security/policy:
+    get:
+      tags: [Security]
+      summary: 取得当前密码与验证安全策略
+      operationId: getSecurityPolicy
+      description: |
+        返回复合资源：12 项密码/会话策略来自 `system_security_policies`（`policy_id = 1`），
+        5 项 `privacy_*` / `security_*` 来自 `system_configs`。键缺失时按模型声明的默认值兜底。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/SecurityPolicy' }
+    put:
+      tags: [Security]
+      summary: 更新安全策略（全量替换，需超管 + step-up）
+      operationId: updateSecurityPolicy
+      description: |
+        需 `ROLE_SUPER_ADMIN` 且 Header 带有效 `X-Step-Up-Token`，并写入 `admin_operation_logs`
+        （`target_module = 'SECURITY_POLICY'`）。
+
+        写入范围（同一事务）：
+        | 请求字段 | 落点 |
+        | :--- | :--- |
+        | 12 个密码/会话字段（必填） | `system_security_policies.policy_id = 1` |
+        | `privacy_require_consent_checkbox` | `system_configs.'privacy.require_consent_checkbox'` |
+        | `privacy_enable_opt_out` | `system_configs.'privacy.enable_opt_out'` |
+        | `privacy_auto_purge_days` | `system_configs.'privacy.auto_purge_days'` |
+        | `security_default_tamper_action` | `system_configs.'security.default_tamper_action'` |
+        | `security_reset_lock_enabled` | `system_configs.'security.reset_lock_enabled'` |
+
+        5 个可选字段**未提供时保留现值**；`privacy_auto_purge_days` 变更后，排程任务负责重算
+        `users.retention_expires_at`。`security_*` 两项只影响**后续认领**的设备，不改已认领设备。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateSecurityPolicyRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '400': { $ref: '#/components/responses/Err400' }
+        '403': { $ref: '#/components/responses/Err403' }
+
+  /display/board:
+    get:
+      tags: [Display]
+      summary: 电视墙 / Kiosk 看板数据（看板金钥鉴权，免管理员登录）
+      operationId: getDisplayBoard
+      security: []
+      description: |
+        以 `kiosk_display_tokens.token_hash` 校验，非 JWT。令牌可绑定 `bound_ip` 防止连接外流；
+        `is_active = 0` 或已过 `expires_at` 一律回 403。本端点**纯只读**，不接受任何写操作，
+        每次调用更新 `last_accessed_at`。
+      parameters:
+        - { name: token, in: query, required: true, schema: { type: string }, description: 看板长效金钥明文 }
+        - { name: view, in: query, schema: { $ref: '#/components/schemas/DisplayView' }, description: 省略则取令牌绑定的 scope_view }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/DisplayBoard' }
+        '403':
+          description: 金钥无效 / 逾期 / 来源 IP 不符 (9004)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  /display/tokens:
+    get:
+      tags: [Display]
+      summary: 查询已发放的看板金钥（不回传明文）
+      operationId: listDisplayTokens
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/DisplayTokenSummary' }
+        '403': { $ref: '#/components/responses/Err403' }
+    post:
+      tags: [Display]
+      summary: 生成电视墙 / Kiosk 专用长效看板金钥（限超管）
+      operationId: createDisplayToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateDisplayTokenRequest' }
+      responses:
+        '200':
+          description: 成功（金钥明文仅本次回传）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/DisplayTokenResult' }
+        '403': { $ref: '#/components/responses/Err403' }
+
+  /privacy/decrypt-requests:
+    get:
+      tags: [Security]
+      summary: 查询隐私调阅申请（含待我签核队列）
+      operationId: listDecryptRequests
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [PENDING, APPROVED, REJECTED, EXPIRED] } }
+        - { name: pending_for_me, in: query, schema: { type: boolean }, description: 'true 只看等待当前账号签核的' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/DecryptRequest' }
+        '403': { $ref: '#/components/responses/Err403' }
+    post:
+      tags: [Security]
+      summary: 发起隐私调阅申请（第一钥）
+      operationId: createDecryptRequest
+      description: 须填合法事由；默认返回去识别化视图，真实个资须第二钥签核后方可解盲。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateDecryptRequestRequest' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          request_id: { type: string, example: PRV-20261109-001 }
+                          deidentified_preview: { type: string, description: 打码后的预览数据 }
+        '400': { $ref: '#/components/responses/Err400' }
+        '403': { $ref: '#/components/responses/Err403' }
+
+  /privacy/decrypt-requests/{request_id}/approve:
+    parameters:
+      - { name: request_id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [Security]
+      summary: 第二钥签核（申请人不得自签，需 PRIVACY_APPROVE + step-up）
+      operationId: approveDecryptRequest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [APPROVE, REJECT] }
+                comment: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/OkEmpty' }
+        '403':
+          description: 无 PRIVACY_APPROVE 或申请人自签 (9004 / 9006)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiResponse' }
+        '404': { $ref: '#/components/responses/Err404' }
+
+  /pki/renew:
+    post:
+      tags: [System]
+      summary: 凭证展期（到期前 60 天呼叫）
+      operationId: renewCertificate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subject_type, subject_id, csr_pem]
+              properties:
+                subject_type: { type: string, enum: [DEVICE, SERVER] }
+                subject_id: { type: string, description: device_mac 或 server hostname }
+                csr_pem: { type: string, description: PKCS#10 PEM }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          cert_pem: { type: string }
+                          ca_chain_pem: { type: string }
+                          not_after: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/Err400' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  responses:
+    OkEmpty:
+      description: 成功
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiResponse' }
+    OkLogin:
+      description: 成功
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data: { $ref: '#/components/schemas/LoginResult' }
+    Err400:
+      description: 参数错误 (9001)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiResponse' }
+    Err401:
+      description: 未认证 (9002 / 9003)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiResponse' }
+    Err403:
+      description: 权限不足 (9004)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiResponse' }
+    Err404:
+      description: 不存在 (9005)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiResponse' }
+    Err409:
+      description: 冲突 (9006 OCC 或业务冲突)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiResponse' }
+    Err429:
+      description: 限流 (9007 / 2011)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiResponse' }
+
+  schemas:
+    ApiResponse:
+      type: object
+      required: [status_code, message, timestamp, request_id]
+      properties:
+        status_code:
+          type: integer
+          description: 0 = 成功；其余见 ICD §11 错误码表
+          example: 0
+        error_code:
+          type: string
+          nullable: true
+          example: null
+        message:
+          type: string
+          example: OK
+        data:
+          nullable: true
+          description: 业务数据；失败时可为 null
+        timestamp:
+          type: string
+          format: date-time
+          example: '2026-11-04T08:00:00Z'
+        request_id:
+          type: string
+          example: req-9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+
+    CredType:
+      type: string
+      enum: [FACE, CARD, LICENSE_PLATE, DYNAMIC_QR, STANDALONE_PIN, MFA_PIN]
+    CredStatus:
+      type: string
+      enum: [ACTIVE, REVOKED, EXPIRED]
+    UserType:
+      type: string
+      enum: [EMPLOYEE, CONTRACTOR, VISITOR, VIP]
+    UserStatus:
+      type: string
+      enum: [ACTIVE, SUSPENDED, BLACKLIST]
+    VerifyResult:
+      type: string
+      enum: [GRANTED, DENIED_NO_PRIVILEGE, DENIED_FAKE_FACE, DENIED_BLACKLIST]
+    Direction:
+      type: string
+      enum: [IN, OUT]
+    RefundUnit:
+      type: string
+      enum: [CURRENCY, POINTS]
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, example: admin }
+        password: { type: string, format: password }
+        totp_code:
+          type: string
+          pattern: '^[0-9]{6}$'
+          description: 该账号 `mfa_enabled = 1` 时必填；首次省略则回 `mfa_required = true`，带上后重新提交
+    LoginResult:
+      type: object
+      properties:
+        access_token: { type: string, nullable: true, description: '`mfa_required = true` 时为 null' }
+        token_type: { type: string, example: Bearer }
+        mfa_required:
+          type: boolean
+          default: false
+          description: 需补送 `totp_code` 重新登录；此时不下发 access_token
+        expires_in: { type: integer, example: 86400, description: 秒 }
+        session_version: { type: integer, example: 1 }
+        role_code: { type: string, example: ROLE_SUPER_ADMIN }
+        permissions:
+          type: array
+          items: { type: string }
+          example: [USER_WRITE, DOOR_VIEW]
+    AdminProfile:
+      type: object
+      properties:
+        admin_id: { type: integer }
+        username: { type: string }
+        full_name: { type: string }
+        role_code: { type: string }
+        data_scopes:
+          type: array
+          items:
+            type: object
+            properties:
+              scope_type: { type: string, enum: [ALL, SITE, DEPARTMENT] }
+              scope_value: { type: string, nullable: true }
+
+    UserSummary:
+      type: object
+      properties:
+        user_id: { type: string, example: EMP-10023, description: 内部主键；单独出现时仅作参照，身分一律以 user_uuid 为准；不得假设等于工号 }
+        user_uuid: { type: string, format: uuid, readOnly: true, example: 3f2b1c9e-8a4d-4c1b-9e77-0d5a6b2c4f11, description: 后端强制唯一的身分锚点；端侧仅存其 FNV-1a 64-bit hash，不存明文 }
+        emp_no: { type: string, nullable: true, example: '10023', description: 工号；无工号场域为 null，有值时全局唯一（部分唯一索引） }
+        name: { type: string, nullable: true, example: 王小美, description: 姓名；纯工号或两者皆无的场域为 null }
+        display_name: { type: string, readOnly: true, example: 钟小离 (E042), description: '后端组装的消歧义显示名：工号+姓名 → 陈志明 (E042)；纯姓名 → 陈志明 (#8A3F)；纯工号 → E042；皆无 → #8A3F。端侧 USER.display_name 直接使用，UTF-8 ≤ 32 B' }
+        user_type: { $ref: '#/components/schemas/UserType' }
+        dept_id: { type: integer, nullable: true }
+        dept_name: { type: string }
+        status: { $ref: '#/components/schemas/UserStatus' }
+        version: { type: integer, description: OCC 版本号 }
+
+    UserDetail:
+      allOf:
+        - $ref: '#/components/schemas/UserSummary'
+        - type: object
+          properties:
+            email: { type: string, nullable: true }
+            phone: { type: string, nullable: true }
+            shift_id: { type: integer, nullable: true, description: 默认班次 }
+            valid_from: { type: string, format: date-time }
+            valid_until: { type: string, format: date-time, nullable: true, description: null = 长期有效 }
+            consent_signed_at:
+              type: string
+              format: date-time
+              nullable: true
+              description: 生物特征告知同意签署时间 (UTC)；null = 未签署/未要求（受 `privacy.require_consent_checkbox` 控制是否强制）
+            biometric_opt_out:
+              type: boolean
+              description: |
+                拒绝生物特征（US-B-05）。true = 改以实体卡 / QR / PIN 通行，对应 DB `users.biometric_opt_out = 1`；
+                是否开放该选项由 `privacy.enable_opt_out` 决定。
+            credentials:
+              type: array
+              items: { $ref: '#/components/schemas/CredentialSummary' }
+
+    CredentialSummary:
+      type: object
+      properties:
+        cred_id: { type: integer }
+        cred_type: { $ref: '#/components/schemas/CredType' }
+        cred_value: { type: string, description: 卡号 / 车牌 / 特征 Hash；人脸不回传明文 }
+        card_tech:
+          type: string
+          enum: [NONE, MIFARE_CLASSIC_1K, MIFARE_DESFIRE_EV3]
+          description: 仅 CARD 有意义
+        key_version: { type: integer, nullable: true, description: DESFire 密钥版本；密钥本体永不回传 }
+        status: { $ref: '#/components/schemas/CredStatus' }
+        valid_start: { type: string, format: date-time, nullable: true }
+        valid_end: { type: string, format: date-time, nullable: true }
+
+    PrivacyExportPayload:
+      type: object
+      description: |
+        当事人个资副本（DSAR）。**不含**生物特征本体、密钥材料、PIN 哈希与其它人员记录。
+      properties:
+        export_version: { type: string, example: '1.0' }
+        exported_at: { type: string, format: date-time }
+        requested_by:
+          type: string
+          nullable: true
+          description: 发起导出的管理员账号；当事人自助导出时为 null
+        user:
+          type: object
+          properties:
+            user_id: { type: string, example: EMP-10023 }
+            emp_no: { type: string, nullable: true }
+            name: { type: string, nullable: true }
+            user_type: { $ref: '#/components/schemas/UserType' }
+            dept_id: { type: integer, nullable: true }
+            status: { type: string }
+            email: { type: string, nullable: true }
+            phone: { type: string, nullable: true }
+            valid_from: { type: string, format: date-time }
+            valid_until: { type: string, format: date-time, nullable: true }
+            consent_signed_at:
+              type: string
+              format: date-time
+              nullable: true
+              description: 生物特征告知同意签署时间
+            biometric_opt_out:
+              type: boolean
+              description: 是否拒绝生物特征（true = 以实体卡 / QR / PIN 通行）
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
+        credentials:
+          type: array
+          description: 仅类型 / 状态 / 脱敏值；人脸为特征 SHA-256，卡号前 6 后 4 掩码
+          items:
+            type: object
+            properties:
+              cred_type: { $ref: '#/components/schemas/CredType' }
+              status: { $ref: '#/components/schemas/CredStatus' }
+              cred_value_masked: { type: string, example: '3C2AF4******A2D3' }
+              card_tech: { type: string, nullable: true }
+              valid_start: { type: string, format: date-time, nullable: true }
+              valid_end: { type: string, format: date-time, nullable: true }
+        events:
+          type: array
+          description: 通行明细；影像只给路径引用，不内嵌二进制
+          items:
+            type: object
+            properties:
+              timestamp: { type: string, format: date-time }
+              door_id: { type: integer }
+              direction: { type: string, enum: [IN, OUT, UNKNOWN] }
+              verify_result:
+                type: string
+                enum: [GRANTED, DENIED_NO_PRIVILEGE, DENIED_FAKE_FACE, DENIED_BLACKLIST]
+              cred_type: { $ref: '#/components/schemas/CredType' }
+              snapshot_path: { type: string, nullable: true, description: 抓拍影像存储路径（受权限控制，非直链） }
+        redaction_note:
+          type: string
+          description: 说明因合规或权限而排除的内容，便于当事人理解
+
+    CreateUserRequest:
+      type: object
+      required: [user_id, user_type]
+      description: 'user_uuid 由后端生成（UUIDv4）。emp_no 与 name 均可省略：无工号场域留 null、无姓名场域留 null；两者皆为空时显示名退化为 #hash（见服务器端规格 §3.4）'
+      properties:
+        user_id: { type: string, example: EMP-10023, description: 客户端提供的稳定业务键（如 EMP-10023）；须全局唯一；后端不假设其等于工号 }
+        emp_no: { type: string, nullable: true, description: 工号；无工号请留 null，不可传空字符串 }
+        name: { type: string, nullable: true, description: 姓名；纯工号或两者皆无的场域可为 null }
+        user_type: { $ref: '#/components/schemas/UserType' }
+        dept_id: { type: integer, nullable: true }
+        subcon_id: { type: integer, nullable: true }
+        email: { type: string }
+        phone: { type: string }
+        shift_id: { type: integer, nullable: true }
+        valid_until: { type: string, format: date-time, nullable: true }
+        consent_signed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 生物特征告知同意签署时间；可回填纸本签署日
+        biometric_opt_out:
+          type: boolean
+          description: 拒绝生物特征，改以实体卡 / QR / PIN 通行；`privacy.enable_opt_out = false` 时不可设为 true
+
+    UpdateUserRequest:
+      allOf:
+        - $ref: '#/components/schemas/CreateUserRequest'
+        - type: object
+          required: [version]
+          properties:
+            version: { type: integer, description: 必须与 DB 当前版本一致，否则回 9006 }
+
+    CreateCredentialRequest:
+      type: object
+      required: [cred_type, cred_value]
+      properties:
+        cred_type: { $ref: '#/components/schemas/CredType' }
+        cred_value:
+          type: string
+          description: |
+            FACE           → 改用 multipart/form-data 上传 file，本字段忽略
+            CARD           → 卡号 UID，如 A1B2C301
+            LICENSE_PLATE  → 车牌，如 ABC-1234
+            DYNAMIC_QR     → TOTP 种子或短效 token
+            STANDALONE_PIN → 6 位数 PIN（服务器端 Argon2id 哈希后存储）
+            MFA_PIN        → 6 位数 PIN
+        valid_start: { type: string, format: date-time, nullable: true }
+        valid_end: { type: string, format: date-time, nullable: true }
+        card_tech:
+          type: string
+          enum: [NONE, MIFARE_CLASSIC_1K, MIFARE_DESFIRE_EV3]
+          default: NONE
+          description: 仅 `cred_type = CARD` 需要；选 DESFire 时须同时给出 `desfire_key_hex`
+        desfire_key_hex:
+          type: string
+          writeOnly: true
+          description: |
+            DESFire EV3 的 AES-128 SAM 密钥（32 位 hex，如 `00112233445566778899AABBCCDDEEFF`）。
+            仅写入，永不回传；服务端以 AES-256-GCM 封装后存入 `credentials.key_material_enc`。
+        key_version:
+          type: integer
+          description: DESFire 应用密钥版本，轮替时递增，默认 1
+
+    UpdateCredentialRequest:
+      type: object
+      properties:
+        cred_value: { type: string }
+        valid_start: { type: string, format: date-time, nullable: true }
+        valid_end: { type: string, format: date-time, nullable: true }
+        card_tech:
+          type: string
+          enum: [NONE, MIFARE_CLASSIC_1K, MIFARE_DESFIRE_EV3]
+        desfire_key_hex:
+          type: string
+          writeOnly: true
+          description: 轮替 DESFire 密钥时给出；更新会令 `key_version` 自增
+        status: { $ref: '#/components/schemas/CredStatus' }
+
+    Door:
+      type: object
+      properties:
+        door_id: { type: integer }
+        door_code:
+          type: string
+          example: HQ-A01-1F-E
+          description: 门点代号（案场前缀+位置）。跨系统整合、名单导入与现场除错的稳定业务键；改名不影响
+        door_name:
+          type: string
+          example: A栋1楼大厅东侧
+          description: 门点名称，仅显示用，允许重名
+        device_mac: { type: string, example: '0080E1020304' }
+        exit_device_type:
+          type: string
+          enum: [BUTTON_REX, SLAVE_OSDP_CARD, SLAVE_WIEGAND, MS5T18_FACE]
+        exit_device_mac: { type: string, nullable: true }
+        lock_relay_owner:
+          type: string
+          enum: [ENTRY_UNIT, EXIT_UNIT, EXTERNAL_POWER_BOX]
+        mfa_mode:
+          type: string
+          enum: [NONE, FACE_AND_CARD, FACE_AND_PIN]
+          description: 单人双因子验证模式（NONE = 单一因子放行）
+        apb_mode:
+          type: string
+          enum: [NONE, SOFT, HARD, IN_COOLDOWN]
+        comm_mode:
+          type: string
+          enum: [IP_MQTT, RS485_OSDP]
+        status:
+          type: string
+          readOnly: true
+          enum: [ONLINE, OFFLINE, ALARM, MAINTENANCE]
+          description: |
+            门点在线状态。**派生自 `devices.status`（进门侧终端），只读**——数据库 `doors` 表不存储此列，
+            以免与 `devices` 形成双写不一致。变动请走设备心跳，不通过 `PUT /doors/{door_id}` 修改。
+        lock_mode:
+          type: string
+          enum: [NORMAL, HOLD_OPEN, FIRE_RELEASE, LOCKDOWN]
+          description: |
+            门点控制模式，与 ICD `Door.SetMode` 一一对应。只能通过 `POST /doors/{door_id}/action` 或火警联动变更，
+            **不在 `UpdateDoorRequest` 中**，以免绕过 step-up 二次验证与操作审计。
+        lock_mode_changed_at: { type: string, format: date-time, nullable: true }
+        lock_mode_changed_by:
+          type: integer
+          nullable: true
+          description: 触发模式切换的 admin_id；火警／失效安全联动为 null
+        relay_delay_ms: { type: integer, example: 3000 }
+        in_cooldown_sec: { type: integer, example: 10, description: 重复进门防呆冷却秒数 }
+        in_exceeded_sec:
+          type: integer
+          example: 30
+          description: 门逾时未关阈值秒数；超过触发 P2 预警，120 秒升 P1
+        is_direction_inverted: { type: boolean, description: ADR-15 闸机施工方向反转 }
+        counts_occupancy: { type: boolean, description: true 才计入 zones.current_count }
+        in_zone_id: { type: integer, nullable: true }
+        out_zone_id: { type: integer, nullable: true }
+        version: { type: integer }
+
+    UpdateDoorRequest:
+      type: object
+      required: [version]
+      properties:
+        door_code:
+          type: string
+          description: 门点代号；变更需保证全场唯一（冲突返回 9006）
+        door_name: { type: string }
+        exit_device_type:
+          type: string
+          enum: [BUTTON_REX, SLAVE_OSDP_CARD, SLAVE_WIEGAND, MS5T18_FACE]
+        exit_device_mac: { type: string, nullable: true }
+        lock_relay_owner:
+          type: string
+          enum: [ENTRY_UNIT, EXIT_UNIT, EXTERNAL_POWER_BOX]
+        mfa_mode:
+          type: string
+          enum: [NONE, FACE_AND_CARD, FACE_AND_PIN]
+        apb_mode:
+          type: string
+          enum: [NONE, SOFT, HARD, IN_COOLDOWN]
+        comm_mode:
+          type: string
+          enum: [IP_MQTT, RS485_OSDP]
+        relay_delay_ms: { type: integer }
+        in_cooldown_sec: { type: integer, minimum: 0, maximum: 600 }
+        in_exceeded_sec: { type: integer, minimum: 5, maximum: 600 }
+        is_direction_inverted: { type: boolean }
+        counts_occupancy: { type: boolean }
+        in_zone_id: { type: integer, nullable: true }
+        out_zone_id: { type: integer, nullable: true }
+        version: { type: integer }
+
+    AccessEvent:
+      type: object
+      properties:
+        event_uuid: { type: string, format: uuid }
+        timestamp: { type: string, format: date-time, description: UTC }
+        door_id: { type: integer }
+        door_name: { type: string }
+        user_id: { type: string, nullable: true }
+        cred_type: { $ref: '#/components/schemas/CredType' }
+        cred_id: { type: integer, nullable: true }
+        verify_result: { $ref: '#/components/schemas/VerifyResult' }
+        direction: { $ref: '#/components/schemas/Direction' }
+        mask_status: { type: integer, nullable: true, enum: [-1, 0, 1] }
+        helmet_status: { type: integer, nullable: true, enum: [-1, 0, 1] }
+        snapshot_path: { type: string, nullable: true }
+        ingest_path:
+          type: string
+          readOnly: true
+          enum: [MQTT, OSDP_GW]
+          description: 入库通道（MQTT 直送 / 经串列闸道器 OSDP 回收）；485 事件的 snapshot_path 必为 null
+        error_code: { type: string, nullable: true, example: ERR_SCHEDULE_DISALLOWED }
+
+    AttendanceSummary:
+      type: object
+      properties:
+        work_date: { type: string, format: date, example: '2026-11-04' }
+        user_id: { type: string }
+        first_in_time: { type: string, format: date-time, nullable: true }
+        last_out_time: { type: string, format: date-time, nullable: true }
+        total_duration_min: { type: integer }
+        late_minutes: { type: integer }
+        early_leave_minutes: { type: integer }
+        attendance_status:
+          type: string
+          enum: [NORMAL, LATE, EARLY_LEAVE, ABSENT, HOLIDAY]
+
+    VisitorInvitation:
+      type: object
+      properties:
+        invitation_id: { type: string }
+        visitor_name: { type: string }
+        host_user_id: { type: string }
+        valid_start: { type: string, format: date-time }
+        valid_end: { type: string, format: date-time }
+        checkin_status:
+          type: string
+          enum: [PENDING, CHECKED_IN, CHECKED_OUT, NO_SHOW]
+        assigned_space_code: { type: string, nullable: true, example: B1-V01 }
+
+    CreateInvitationRequest:
+      type: object
+      required: [visitor_name, host_user_id, valid_start, valid_end]
+      properties:
+        visitor_name: { type: string }
+        host_user_id: { type: string }
+        visitor_email: { type: string }
+        visitor_phone: { type: string }
+        valid_start: { type: string, format: date-time }
+        valid_end: { type: string, format: date-time }
+        reserve_parking: { type: boolean, default: false }
+
+    ParkingLot:
+      type: object
+      properties:
+        lot_id: { type: integer }
+        lot_code: { type: string, example: LOT-B1 }
+        lot_name: { type: string }
+        total_capacity: { type: integer }
+        reserved_capacity: { type: integer }
+        available_spaces: { type: integer, description: 衍生字段，由车位状态汇总 }
+        version: { type: integer }
+
+    DisputeTicket:
+      type: object
+      properties:
+        ticket_id: { type: string, example: DISP-20261104-001 }
+        target_type: { type: string, enum: [DINING, ATTENDANCE, PARKING] }
+        reference_id: { type: string }
+        claimant_user_id: { type: string }
+        actual_user_id: { type: string, nullable: true }
+        dispute_reason: { type: string }
+        status: { type: string, enum: [PENDING, APPROVED, REJECTED] }
+        refund_unit: { $ref: '#/components/schemas/RefundUnit' }
+        refund_amount: { type: number, format: double }
+        arbitration_notes: { type: string, nullable: true }
+        resolved_at: { type: string, format: date-time, nullable: true }
+
+    # ---- 账号安全治理 ----
+    ChangePasswordRequest:
+      type: object
+      required: [old_password, new_password]
+      properties:
+        old_password: { type: string, format: password }
+        new_password:
+          type: string
+          format: password
+          minLength: 8
+          description: 须满足 `system_security_policies` 的复杂度与历史防重复要求
+
+    MfaSetupResult:
+      type: object
+      properties:
+        secret:
+          type: string
+          description: Base32 明文仅本次回传；落库为 AES-256 密文 (`admin_users.mfa_secret`)
+          example: JBSWY3DPEHPK3PXP
+        otpauth_uri:
+          type: string
+          example: otpauth://totp/MS-5T18:admin?secret=JBSWY3DPEHPK3PXP&issuer=MS-5T18
+        qr_code_svg: { type: string, description: 由 otpauth_uri 渲染的 SVG 字符串 }
+
+    MfaVerifyRequest:
+      type: object
+      required: [passcode]
+      properties:
+        passcode: { type: string, pattern: '^[0-9]{6}$', example: '481029' }
+
+    StepUpRequest:
+      type: object
+      required: [reauth_credential, target_action]
+      properties:
+        reauth_credential:
+          type: object
+          required: [type, value]
+          properties:
+            type: { type: string, enum: [PASSWORD, TOTP] }
+            value: { type: string }
+        target_action:
+          type: string
+          example: PURGE_DB
+          description: 目标高危动作代码，如 PURGE_DB / LOCKDOWN / RESTORE_DB / PRIVACY_DECRYPT
+
+    StepUpResult:
+      type: object
+      properties:
+        step_up_token: { type: string }
+        expires_in: { type: integer, example: 300, description: 秒 }
+        authorized_action: { type: string }
+
+    SecurityPolicy:
+      type: object
+      description: |
+        安全策略资源（复合资源）：
+        · 密码/会话类 12 项读写 `system_security_policies`（`policy_id = 1` 单行）；
+        · `privacy_*` / `security_*` 5 项读写 `system_configs` 对应键（见 PUT 说明的字段映射表）。
+        GET 时若 `system_configs` 键缺失（未升级的旧库），按此处声明的默认值兜底，不返回错误。
+      properties:
+        security_level:
+          type: string
+          enum: [HIGH_COMPLIANCE, STANDARD, RELAXED]
+          description: |
+            预设范本档位。"一键套用预设" = 前端先按下列矩阵填充 16 个可配置字段（`security_level` 本身是档位标识，不在矩阵内），
+            再允许逐项微调后 PUT。PUT 时若不显式指定，服务端不会按档位自动重算其他字段。
+
+            | 字段 | HIGH_COMPLIANCE | STANDARD | RELAXED |
+            | :--- | ---: | ---: | ---: |
+            | password_expire_days | 90 | 180 | 0 |
+            | password_min_length | 14 | 10 | 8 |
+            | require_uppercase | true | true | false |
+            | require_lowercase | true | true | false |
+            | require_digit | true | true | false |
+            | require_special_char | true | false | false |
+            | history_check_count | 12 | 3 | 1 |
+            | max_failed_attempts | 3 | 5 | 10 |
+            | lockout_duration_min | 30 | 15 | 5 |
+            | idle_timeout_min | 15 | 30 | 120 |
+            | enforce_admin_mfa | true | false | false |
+            | privacy_require_consent_checkbox | true | false | false |
+            | privacy_enable_opt_out | true | false | false |
+            | privacy_auto_purge_days | 365 | 0 | 0 |
+            | security_default_tamper_action | ZEROIZE | LOCK_DOOR | LOCK_DOOR |
+            | security_reset_lock_enabled | true | true | false |
+
+            `STANDARD` 一列与 `system_security_policies` 出厂种子值一致；`HIGH_COMPLIANCE` 对齐「军工半导体」档；
+            `RELAXED` 对齐「微型小店」档（允许长会话、免密过期）。
+        password_expire_days: { type: integer, example: 180, description: 0 = 永不过期 }
+        password_min_length: { type: integer, example: 10, minimum: 8 }
+        require_uppercase: { type: boolean }
+        require_lowercase: { type: boolean }
+        require_digit: { type: boolean }
+        require_special_char: { type: boolean }
+        history_check_count: { type: integer, example: 3, maximum: 24 }
+        max_failed_attempts: { type: integer, example: 5 }
+        lockout_duration_min: { type: integer, example: 15 }
+        idle_timeout_min: { type: integer, example: 30 }
+        enforce_admin_mfa: { type: boolean }
+        privacy_require_consent_checkbox:
+          type: boolean
+          description: |
+            建檔時是否強制顯示並勾選同意書（TW-P-01 / US-B-02 / EU-G-02）。
+            读写 `system_configs.'privacy.require_consent_checkbox'`；`false` = 不強制（各案場法规不同）。
+        privacy_enable_opt_out:
+          type: boolean
+          description: |
+            是否允许人员拒绝生物特征（US-B-05）。`false` 时表单不显示该选项，所有人必须提供人脸；
+            `true` 时开放 Opt-out 入口，勾选后写入 `users.biometric_opt_out = 1`，该人员改以实体卡 / QR / PIN 通行。
+        privacy_auto_purge_days:
+          type: integer
+          minimum: 0
+          maximum: 1095
+          description: |
+            离职（`users.valid_until`）后自动抹除生物特征的天数；`0` = 关闭排程，上限 1095。
+            排程据此维护 `users.retention_expires_at`，仅抹除特征与抓拍，人员行仍走软删除。
+        security_default_tamper_action:
+          type: string
+          enum: [LOCK_DOOR, ZEROIZE]
+          description: |
+            新设备认领时写入 `devices.tamper_action` 的全厂默认防拆策略（BF-28）。
+            `LOCK_DOOR` 锁门并保留 Flash 证据；`ZEROIZE` 额外加密擦除特征区，设备回到未认领状态。
+            写入后与全局默认解耦——修改本字段只影响后续认领。
+        security_reset_lock_enabled:
+          type: boolean
+          description: |
+            新设备认领时写入 `devices.reset_lock_enabled`（F-19.1）。
+            `true` = 实体 Reset 长按仅重启、不清除资料；`false` = 长按可恢复出厂。
+            合法退役走服务器下发的抹除指令，不依赖实体键。
+        updated_at: { type: string, format: date-time, readOnly: true }
+
+    UpdateSecurityPolicyRequest:
+      description: |
+        安全策略全量替换（复合资源）。
+        · 12 个密码/会话字段仍为**必填**，写入 `system_security_policies`；
+        · 5 个 `privacy_*` / `security_*` 字段为**可选**：未提供 = 保留现值，便于"先套用预设、再局部微调"，
+          也保证旧客户端（不认识新字段）PUT 时不会把它们清空；这 5 项落在 `system_configs`；
+        · 服务端在同一事务内写两张表，任一失败则整体回滚。
+      allOf:
+        - $ref: '#/components/schemas/SecurityPolicy'
+        - type: object
+          required:
+            - security_level
+            - password_expire_days
+            - password_min_length
+            - history_check_count
+            - max_failed_attempts
+            - lockout_duration_min
+            - idle_timeout_min
+            - enforce_admin_mfa
+
+    # ---- 门点动作与监控 ----
+    DoorAction:
+      type: string
+      enum: [REMOTE_UNLOCK, HOLD_OPEN, LOCKDOWN, RELEASE_HOLD]
+      description: "与 ICD §8 下行指令一一对应；RELEASE_HOLD 即 Door.SetMode { mode: Normal }（常闭）"
+
+    DoorActionRequest:
+      type: object
+      required: [action, reason]
+      properties:
+        action: { $ref: '#/components/schemas/DoorAction' }
+        duration_ms:
+          type: integer
+          default: 3000
+          minimum: 500
+          maximum: 30000
+          description: 仅 REMOTE_UNLOCK 使用；其余为持续态，忽略此字段
+        reason: { type: string, example: Receptionist Manual Release }
+
+    DoorLockState:
+      type: string
+      enum: [CLOSED, OPEN, HOLD_OPEN, LOCKDOWN]
+      description: 设备实时物理状态（来自 MQTT `/status` 上报，非 DB 字段）；与持久化的 `doors.lock_mode`（管制模式）正交，不可互相取代
+
+    DoorSummary:
+      type: object
+      properties:
+        door_id: { type: integer }
+        door_code: { type: string, example: HQ-A01-1F-E }
+        door_name: { type: string, example: 1F大厅 }
+        device_mac: { type: string, example: '0080E1020304' }
+        status: { type: string, enum: [ONLINE, OFFLINE, ALARM, MAINTENANCE], description: 派生自 devices.status（持久化） }
+        lock_mode:
+          type: string
+          enum: [NORMAL, HOLD_OPEN, FIRE_RELEASE, LOCKDOWN]
+          description: 取自 doors.lock_mode（持久化）；页面重载后据此还原常开／封锁徽章
+        lock_state: { $ref: '#/components/schemas/DoorLockState' }
+        apb_mode: { type: string, enum: [NONE, SOFT, HARD, IN_COOLDOWN] }
+        alarm_level:
+          type: string
+          enum: [NONE, P0, P1, P2, P3]
+          description: 见《功能字典》§4.1 告警分级，P0 最高
+        last_event_at: { type: string, format: date-time, nullable: true }
+        last_event_user: { type: string, nullable: true }
+        zone_current_count: { type: integer, nullable: true, description: 仅 counts_occupancy = 1 的门点回传 }
+
+    # ---- WebSocket 推播 ----
+    LiveEvent:
+      type: object
+      required: [type, server_time]
+      properties:
+        type: { type: string, enum: [EVENT, DOOR_STATE, PRESENCE, PONG] }
+        server_time: { type: string, format: date-time }
+        sequence: { type: integer, description: 单调递增序号，客户端据此识别漏帧 }
+        payload:
+          description: 依 type 取对应结构
+          oneOf:
+            - $ref: '#/components/schemas/AccessEvent'
+            - $ref: '#/components/schemas/DoorSummary'
+            - $ref: '#/components/schemas/PresenceInfo'
+
+    PresenceInfo:
+      type: object
+      description: 在线编辑感知帧（谁正在编辑哪个资源）
+      properties:
+        resource: { type: string, example: /users/EMP-10023 }
+        admin_id: { type: integer }
+        admin_name: { type: string }
+        action: { type: string, enum: [JOIN, LEAVE, EDITING] }
+
+    # ---- 权限组 ----
+    AccessGroupBinding:
+      type: object
+      required: [door_id]
+      properties:
+        door_id: { type: integer }
+        schedule_id: { type: integer, default: 1, description: 1 = 全天放行 }
+
+    AccessGroup:
+      type: object
+      properties:
+        group_id: { type: integer }
+        group_name: { type: string, example: 研发组 }
+        description: { type: string, nullable: true }
+        door_bindings:
+          type: array
+          items: { $ref: '#/components/schemas/AccessGroupBinding' }
+        user_ids:
+          type: array
+          items: { type: string }
+        version: { type: integer, description: OCC 版本号 }
+
+    CreateAccessGroupRequest:
+      type: object
+      required: [group_name]
+      properties:
+        group_name: { type: string }
+        description: { type: string }
+        door_bindings:
+          type: array
+          items: { $ref: '#/components/schemas/AccessGroupBinding' }
+        user_ids:
+          type: array
+          items: { type: string }
+
+    UpdateAccessGroupRequest:
+      allOf:
+        - $ref: '#/components/schemas/CreateAccessGroupRequest'
+        - type: object
+          required: [version]
+          properties:
+            version: { type: integer, description: 与 DB 当前版本不一致回 9006 }
+
+    # ---- 看板 ----
+    DisplayView:
+      type: string
+      enum: [MONITOR, MUSTER, ZONE_COUNT]
+      description: MONITOR = 全门点瀑布流；MUSTER = 疏散点名；ZONE_COUNT = 在场人数
+
+    DisplayBoard:
+      type: object
+      properties:
+        view: { $ref: '#/components/schemas/DisplayView' }
+        generated_at: { type: string, format: date-time }
+        zone_id: { type: integer, nullable: true }
+        doors:
+          type: array
+          items: { $ref: '#/components/schemas/DoorSummary' }
+          description: view = MONITOR 时回传
+        zones:
+          type: array
+          description: view = ZONE_COUNT / MUSTER 时回传
+          items:
+            type: object
+            properties:
+              zone_id: { type: integer }
+              zone_name: { type: string }
+              current_count: { type: integer }
+              capacity: { type: integer, nullable: true }
+
+    DisplayTokenSummary:
+      type: object
+      properties:
+        token_id: { type: integer }
+        token_name: { type: string, example: 1F大厅电视墙 }
+        scope_view: { $ref: '#/components/schemas/DisplayView' }
+        scope_zone_id: { type: integer, nullable: true }
+        bound_ip: { type: string, nullable: true }
+        is_active: { type: boolean }
+        expires_at: { type: string, format: date-time, nullable: true }
+        last_accessed_at: { type: string, format: date-time, nullable: true }
+
+    CreateDisplayTokenRequest:
+      type: object
+      required: [token_name]
+      properties:
+        token_name: { type: string, example: 1F大厅电视墙 }
+        scope_view: { $ref: '#/components/schemas/DisplayView' }
+        scope_zone_id: { type: integer, nullable: true }
+        bound_ip: { type: string, nullable: true, example: 192.168.1.200 }
+        expires_days: { type: integer, default: 365, description: 0 = 永久 }
+
+    DisplayTokenResult:
+      allOf:
+        - $ref: '#/components/schemas/DisplayTokenSummary'
+        - type: object
+          properties:
+            token:
+              type: string
+              description: 金钥明文仅本次回传一次；落库为 `token_hash` (SHA-256)
+
+    # ---- 名册导入 / 设备运维 / 排程 ----
+    ImportResult:
+      type: object
+      properties:
+        dry_run: { type: boolean }
+        total_rows: { type: integer }
+        created: { type: integer }
+        updated: { type: integer }
+        skipped: { type: integer }
+        failed: { type: integer }
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              row: { type: integer, description: 文件行号（含表头，从 1 起算） }
+              field: { type: string }
+              message: { type: string }
+
+    DeviceSummary:
+      type: object
+      properties:
+        device_mac: { type: string, example: '0080E1020304' }
+        device_uid: { type: string, nullable: true, example: '002B0049-32335118-30353933', description: 96-bit 芯片 UID；用于授权绑定与凭证 SAN，不作 topic 键 }
+        device_name: { type: string, nullable: true, example: 'HQ-A栋-01F-迎宾大厅-主机' }
+        device_role: { type: string, enum: [DOOR_READER, DINING_KIOSK, TURNSTILE, SENSOR, GATEWAY] }
+        site_id: { type: string, nullable: true }
+        zone_id: { type: integer, nullable: true }
+        door_id: { type: integer, nullable: true, description: 该设备当前绑定的门点；未绑定为 null }
+        ip_address: { type: string, nullable: true, description: 纯 485 设备无 IP，此字段为 null }
+        gateway_endpoint:
+          type: string
+          nullable: true
+          example: '192.168.1.200:5001'
+          description: 上游串列闸道器 IP:Port；**纯 485 设备的唯一可达路径**（IP_MQTT 设备为 null）
+        osdp_addr:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 126
+          example: 1
+          description: OSDP 站号 0x00~0x7E（0x7F 为广播地址，不可分配）；与 gateway_endpoint 组成纯 485 设备的纳管坐标
+        gw_device_mac:
+          type: string
+          nullable: true
+          description: 所属 GATEWAY 设备 MAC（device_role = GATEWAY）
+        comm_mode: { type: string, enum: [IP_MQTT, RS485_OSDP] }
+        firmware_ver: { type: string, nullable: true }
+        status: { type: string, enum: [ONLINE, OFFLINE, ALARM, MAINTENANCE], description: 设备在线状态；证书吊销语义见 cert_revoked }
+        last_heartbeat: { type: string, format: date-time, nullable: true }
+        tamper_action:
+          type: string
+          enum: [LOCK_DOOR, ZEROIZE]
+          description: |
+            未授权防拆联动策略（BF-28）。认领时由 `system_configs.'security.default_tamper_action'` 写入，
+            之后与全局默认解耦；设备侧离线执行。`ZEROIZE` 后设备回到未认领状态，需重新认领。
+        reset_lock_enabled:
+          type: boolean
+          description: 实体 Reset 键策略（F-19.1）：`true` = 长按仅重启、不清除资料；`false` = 长按可恢复出厂
+        cert_revoked:
+          type: boolean
+          description: |
+            设备 mTLS 证书已吊销（BP-05）。Broker 在鉴权阶段直接拒绝连接；与 `status` 正交。
+            重新认领/换证后必须置回 `false`。
+
+    DeviceCandidate:
+      type: object
+      description: |
+        候选设备（后端常驻 mDNS browse 维护的快取条目）。
+        只描述「网络上看到的设备」，不代表已建档；`is_registered=false` 才是可认领对象。
+      properties:
+        device_mac: { type: string, example: '0080E1020304' }
+        device_uid: { type: string, nullable: true, example: '002B0049-32335118-30353933' }
+        ip_address: { type: string, nullable: true }
+        firmware_ver: { type: string, nullable: true }
+        is_registered: { type: boolean, description: 'false 表示浏览到但尚未在 doors / devices 中登记' }
+        is_reachable: { type: boolean, description: 依据设备认领长轮询的 last_seen_at 与 MQTT 会话状态判断 }
+        source:
+          type: string
+          enum: [MDNS, RESCAN]
+          description: |
+            `MDNS`：正常流程（常驻 browse）；`RESCAN`：排障补扫时追加。
+            旧值 `ARP` / `MQTT_LWT` 已移除——ARP 只能给位址线索、取不到 TXT（uid/fw），不能作为认领依据。
+        door_id: { type: integer, nullable: true, description: 已登记时回传所属门点 }
+        first_seen_at:
+          type: string
+          format: date-time
+          description: 后端首次浏览到该设备的时刻（M1 指标终点）
+        last_seen_at:
+          type: string
+          format: date-time
+          description: 最近一次收到广告或认领轮询的时刻
+        pin_reported_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 设备最近一次在 `POST /provision/claim` 上报 PIN 的时刻；超过 60 秒则认领回 `409 PIN_STALE`
+
+    DeviceCandidateSnapshot:
+      type: object
+      required: [snapshot_at, etag, total, candidates]
+      properties:
+        snapshot_at: { type: string, format: date-time }
+        etag:
+          type: string
+          example: 'W/"snap-20261120T080000Z-17"'
+          description: 快照标识；与 `GET /devices/candidates` 的 `ETag` 头一致
+        subnet: { type: string, nullable: true, example: 192.168.1.0/24 }
+        total: { type: integer, example: 3 }
+        candidates:
+          type: array
+          items: { $ref: '#/components/schemas/DeviceCandidate' }
+
+    CandidateEvent:
+      type: object
+      required: [event_id, event, occurred_at]
+      description: |
+        倅选变更事件。事件窗过期不做补放：服务端直接回 `410`，客户端重新取快照。
+      properties:
+        event_id:
+          type: string
+          example: '1024'
+          description: 单调递增；SSE 的 `id:` 字段即此值，可作 `Last-Event-ID`
+        event:
+          type: string
+          enum: [candidate_added, candidate_updated, candidate_removed]
+        occurred_at: { type: string, format: date-time }
+        candidate:
+          allOf: [{ $ref: '#/components/schemas/DeviceCandidate' }]
+          description: 变更后的完整倅选快照；candidate_removed 时为移除前的最后一份
+        changed_fields:
+          type: array
+          items: { type: string }
+          description: 仅 `candidate_updated` 时出现，例如 ["ip_address","last_seen_at"]
+
+    DeviceRescanRequest:
+      type: object
+      properties:
+        subnet: { type: string, example: 192.168.1.0/24, description: 省略则用服务器所在网段 }
+        timeout_sec: { type: integer, default: 8, minimum: 1, maximum: 30, description: 补扫时长上限 }
+        arp:
+          type: boolean
+          default: false
+          description: 同时做同网段 ARP 补位址线索；结果标记 `source=RESCAN`，不可用于认领
+
+    DeviceRescanResult:
+      type: object
+      required: [scanned_at, duration_ms, found, added, updated, failed]
+      properties:
+        scanned_at: { type: string, format: date-time }
+        duration_ms: { type: integer, example: 8012 }
+        found: { type: integer, description: 本次补扫到的候选数 }
+        added: { type: integer, description: 快取中新增的候选数 }
+        updated: { type: integer, description: 快取中被更新的候选数 }
+        failed: { type: integer, description: 解析失败或与快取冲突而丢弃的条目数 }
+        arp_used: { type: boolean }
+        candidates:
+          type: array
+          items: { $ref: '#/components/schemas/DeviceCandidate' }
+
+    DiagnoseResult:
+      type: object
+      required: [device_mac, executed_at]
+      properties:
+        device_mac: { type: string }
+        executed_at: { type: string, format: date-time }
+        overall: { type: string, enum: [PASS, DEGRADED, FAIL] }
+        active_slot:
+          type: string
+          nullable: true
+          enum: [SLOT_A, SLOT_B]
+          description: A/B 双区 Flash 当前活动分区（ICD §10）；`null` 表示本次自检未回报
+        checks:
+          type: array
+          items:
+            type: object
+            properties:
+              check: { type: string, enum: [PING, MQTT_ROUNDTRIP, RELAY_PULSE, READER_LOOPBACK, FIRMWARE_INFO] }
+              ok: { type: boolean }
+              latency_ms: { type: integer, nullable: true }
+              detail: { type: string, nullable: true }
+
+    ClaimDeviceRequest:
+      type: object
+      required: [claim_pin]
+      properties:
+        claim_pin:
+          type: string
+          pattern: '^[0-9]{6}$'
+          description: |
+            设备屏幕显示的 6 位动态 PIN。**由端侧自行产生并显示**（默认 5 分钟刷新一次），
+            并由设备在 `POST /provision/claim` 长轮询中上报；服务器不签发、不下发。
+            校验时取「该设备最近一次上报值」，且该次上报须在 **60 秒内**，否则回 `409 PIN_STALE`。
+            用于证明「操作者确实在设备现场」，防远端冒领。
+        device_name:
+          type: string
+          maxLength: 96
+          description: 现场易读名；省略则由 `door.door_name` 推导
+        device_role:
+          type: string
+          enum: [DOOR_READER, DINING_KIOSK, TURNSTILE, SENSOR, GATEWAY]
+          default: DOOR_READER
+        site_id: { type: string, nullable: true }
+        zone_id: { type: integer, nullable: true }
+        door:
+          description: |
+            `device_role = DOOR_READER` 时必填，与 `devices` 在同一事务内写入。
+            `device_mac` 必须等于路径参数，否则回 400。
+          allOf:
+            - $ref: '#/components/schemas/CreateDoorRequest'
+        static_ip:
+          type: string
+          nullable: true
+          description: |
+            给定则该次认领产生一份 `APPROVED` 下发：设备经挂起中的 `POST /provision/claim`
+            立即收到固定 IP + 服务器地址 + `claim_id`，写 Flash 后回 ACK → 重启 →
+            以固定 IP 连 8883 并关闭 mDNS 广播。
+            省略则仅建档，设备保留 DHCP 与广播（`provision_status = NOT_REQUESTED`）。
+            与其他设备冲突回 `409 IP_CONFLICT`。
+
+    ClaimDeviceResult:
+      type: object
+      required: [device_mac, claim_status, provision_status]
+      properties:
+        device_mac: { type: string, example: '0080E1020304' }
+        device_uid:
+          type: string
+          nullable: true
+          description: 96-bit 芯片 UID；应与 mDNS TXT `uid` 及设备证书 URI SAN 一致
+        claim_status:
+          type: string
+          enum: [CLAIMED]
+          description: 认领完成后设备侧 `claim=PENDING` → `CLAIMED`
+        door_id:
+          type: integer
+          nullable: true
+          description: 建档的门点 ID；`device_role` 非门禁类时为 null
+        provision_status:
+          type: string
+          enum: [NOT_REQUESTED, QUEUED, DELIVERED, ACKED]
+          description: |
+            未传 `static_ip` 为 `NOT_REQUESTED`；传了则至少为 `QUEUED`（已入下发队列，尚未被设备取走），
+            设备长轮询取走后为 `DELIVERED`，收到 `POST /provision/claim/ack` 后为 `ACKED`。
+            本接口不等待设备重启；最终生效结果由设备 `/status` 心跳携带的固定 IP 体现。
+        claim_id:
+          type: string
+          nullable: true
+          example: clm-20261120-0001
+          description: 本次认领的下发识别码；`NOT_REQUESTED` 时为 null。用于 ACK 去重与重复下发
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 值为 `APPROVED` 的有效期限；逾期未 ACK 转 `EXPIRED`，需管理员重新认领
+
+    ProvisionClaimRequest:
+      type: object
+      required: [mac, uid, nonce]
+      description: |
+        `fw` 与 `ts` 建议每轮携带：`ts` 用于服务端校正设备时钟，偏差过大回 `400`。
+
+        `claim_method` 决定授权校验方式：
+        - `MDNS_PIN`（默认）：`pin` 必填，服务器比对设备最近 60 秒内上报的 6 位动态 PIN；
+        - `QR_BATCH`：`batch_token` 必填，服务器比对 `batch_claim_tokens.token_hash`，
+          校验未过期、未作废、配额未用尽，并在**写 devices 行的同一事务**内原子扣减 `used_devices`。
+      properties:
+        mac: { type: string, example: '0080E1020304', description: 12 位十六进制，与 mTLS 证书 URI SAN 的一致性由服务端校验 }
+        uid: { type: string, example: '002B0049-32335118-30353933', description: 96-bit 芯片 UID，须与证书一致 }
+        claim_method:
+          type: string
+          enum: [MDNS_PIN, QR_BATCH]
+          default: MDNS_PIN
+          description: 认领来源；决定下列 `pin` / `batch_token` 哪个必填
+        pin:
+          type: string
+          pattern: '^[0-9]{6}$'
+          description: '`claim_method=MDNS_PIN` 时必填；设备屏幕当前显示的 6 位 PIN，每轮上报，服务器只保留最新一份'
+        batch_token:
+          type: string
+          pattern: '^[0-9a-f]{8,32}$'
+          description: |
+            `claim_method=QR_BATCH` 时必填；来自 QR `MSI1|C|...` 的 `<batch_token_8hex>`。
+            服务端只比对哈希，不存明文。
+        nonce:
+          type: string
+          maxLength: 64
+          description: 每次轮询生成，用于幂等与重放防护
+        fw: { type: string, nullable: true, example: v1.2.0 }
+        ts:
+          type: string
+          format: date-time
+          description: 设备时间
+
+    ProvisionClaimResult:
+      description: |
+        `state` 判别式联合。设备按 `state` 分支处理：
+        `pending` 立即发起下一轮；`approved` 写 Flash 后回 ACK；`denied` 回显原因并重新进入待认领。
+      oneOf:
+        - $ref: '#/components/schemas/ProvisionPending'
+        - $ref: '#/components/schemas/ProvisionApproved'
+        - $ref: '#/components/schemas/ProvisionDenied'
+      discriminator:
+        propertyName: state
+        mapping:
+          pending: '#/components/schemas/ProvisionPending'
+          approved: '#/components/schemas/ProvisionApproved'
+          denied: '#/components/schemas/ProvisionDenied'
+
+    ProvisionPending:
+      type: object
+      required: [state, poll_after_ms]
+      properties:
+        state: { type: string, enum: [pending] }
+        poll_after_ms:
+          type: integer
+          example: 0
+          description: 建议等待毫秒数；挂满 25 s 超时归零，设备应立即发起下一轮
+        server_time: { type: string, format: date-time }
+
+    ProvisionApproved:
+      type: object
+      required: [state, claim_id, expires_at, ip, server]
+      properties:
+        state: { type: string, enum: [approved] }
+        claim_id: { type: string, example: clm-20261120-0001 }
+        expires_at:
+          type: string
+          format: date-time
+          description: 须在此前回 ACK；逾期转 `EXPIRED`
+        ip: { $ref: '#/components/schemas/ProvisionIpConfig' }
+        server: { $ref: '#/components/schemas/ProvisionServerConfig' }
+        door_id: { type: integer, nullable: true }
+        mqtt_username: { type: string, nullable: true, description: 设备改以固定 IP 连 8883 时使用的身份 }
+
+    ProvisionDenied:
+      type: object
+      required: [state, reason]
+      properties:
+        state: { type: string, enum: [denied] }
+        reason:
+          type: string
+          enum: [CLAIM_TIMEOUT, ADMIN_REJECTED, PIN_STALE, UID_MISMATCH, UNKNOWN]
+        detail: { type: string, nullable: true }
+        retry_after_ms: { type: integer, nullable: true, description: 允许重新发起认领的建议间隔 }
+
+    ProvisionIpConfig:
+      type: object
+      required: [mode, address, prefix_len, gateway]
+      description: 固化 IP 设定；`mode=DHCP` 时应忽略其余字段
+      properties:
+        mode: { type: string, enum: [STATIC, DHCP], default: STATIC }
+        address: { type: string, example: 192.168.1.51 }
+        prefix_len: { type: integer, example: 24, minimum: 8, maximum: 30 }
+        gateway: { type: string, example: 192.168.1.1 }
+        dns:
+          type: array
+          items: { type: string }
+          example: ['192.168.1.1', '8.8.8.8']
+
+    ProvisionServerConfig:
+      type: object
+      required: [mqtt_broker, api_base_url]
+      description: 固化后设备应连线的服务器地址；`mqtt_broker` 必须用 IP 或可解析名，不再依赖 mDNS
+      properties:
+        mqtt_broker: { type: string, example: 'ssl://192.168.1.10:8883' }
+        api_base_url: { type: string, example: 'https://192.168.1.10:8443/api/v1' }
+        mqtt_ca_fingerprint: { type: string, nullable: true, description: CA 证书 SHA-256，设备固定校验以防中间人 }
+        ntp_server: { type: string, nullable: true, example: 192.168.1.1 }
+
+    ProvisionClaimAckRequest:
+      type: object
+      required: [mac, claim_id, result]
+      properties:
+        mac: { type: string, example: '0080E1020304' }
+        claim_id: { type: string, example: clm-20261120-0001 }
+        nonce: { type: string, maxLength: 64 }
+        result:
+          type: string
+          enum: [ok, failed]
+          description: 值为 ok 时设备重启并切固定 IP；为 failed 时保留 DHCP，待重新认领
+        detail:
+          type: string
+          nullable: true
+          description: 失败原因，例如 FLASH_WRITE_FAIL / IP_CONFLICT_ON_LINK / CERT_REJECTED
+        ts: { type: string, format: date-time }
+
+    ProvisionClaimAckResult:
+      type: object
+      required: [claim_id, provision_status]
+      properties:
+        claim_id: { type: string, example: clm-20261120-0001 }
+        provision_status:
+          type: string
+          enum: [ACKED, FAILED, EXPIRED]
+          description: 值为 ok 对应 `ACKED`；为 failed 对应 `FAILED`（设备保留 DHCP，需重新认领）；逾时为 `EXPIRED`
+        acknowledged_at: { type: string, format: date-time }
+
+    FotaRequest:
+      type: object
+      required: [target_firmware_version]
+      properties:
+        target_firmware_version:
+          type: string
+          pattern: '^v[0-9]+\.[0-9]+\.[0-9]+$'
+          example: v1.2.0
+        allow_downgrade:
+          type: boolean
+          default: false
+          description: 默认拒绝低于 `devices.firmware_ver` 的版本
+        scheduled_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 省略则立即下发；给值则排程到指定时间
+
+    FotaJob:
+      type: object
+      required: [fota_id, device_mac, target_firmware_version, status]
+      properties:
+        fota_id: { type: string, example: fota_20261113_v120 }
+        device_mac: { type: string, example: '0080E1020304' }
+        target_firmware_version: { type: string, example: v1.2.0 }
+        current_firmware_version: { type: string, nullable: true }
+        target_partition:
+          type: string
+          enum: [BANK_A, BANK_B]
+          description: A/B 双区交替
+        status:
+          type: string
+          enum: [QUEUED, DOWNLOADING, VERIFYING, READY_TO_REBOOT, SUCCESS, FAILED, ROLLED_BACK]
+          description: |
+            `DOWNLOADING` / `VERIFYING` 来自设备 `/cmd/res` 回执；
+            `ROLLED_BACK` 表示验签失败或断电，A/B 双区自动回滚（坏包永不进 Flash）。
+        progress_pct: { type: integer, minimum: 0, maximum: 100, nullable: true }
+        error_code:
+          type: string
+          nullable: true
+          description: 失败时对应 ICD §11 错误码
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time, nullable: true }
+
+    CreateDoorRequest:
+      type: object
+      required: [door_code, door_name, device_mac, exit_device_type]
+      properties:
+        door_code:
+          type: string
+          example: HQ-A01-1F-E
+          description: 门点代号（案场前缀+位置），全场唯一；为跨系统整合与现场除错的稳定键
+        door_name: { type: string, example: A栋1楼大厅东侧 }
+        device_mac: { type: string, example: '0080E1020304' }
+        exit_device_type:
+          type: string
+          enum: [BUTTON_REX, SLAVE_OSDP_CARD, SLAVE_WIEGAND, MS5T18_FACE]
+        exit_device_mac: { type: string, nullable: true }
+        lock_relay_owner:
+          type: string
+          enum: [ENTRY_UNIT, EXIT_UNIT, EXTERNAL_POWER_BOX]
+          default: ENTRY_UNIT
+        mfa_mode:
+          type: string
+          enum: [NONE, FACE_AND_CARD, FACE_AND_PIN]
+          default: NONE
+          description: 单人双因子验证模式；MVP 默认 NONE，仅高安全门点开启
+        apb_mode:
+          type: string
+          enum: [NONE, SOFT, HARD, IN_COOLDOWN]
+          default: NONE
+        in_cooldown_sec: { type: integer, default: 10 }
+        in_exceeded_sec: { type: integer, default: 30, minimum: 5, maximum: 600 }
+        is_direction_inverted: { type: boolean, default: false }
+        in_zone_id: { type: integer, nullable: true }
+        out_zone_id: { type: integer, nullable: true }
+        comm_mode:
+          type: string
+          enum: [IP_MQTT, RS485_OSDP]
+          default: IP_MQTT
+        relay_delay_ms: { type: integer, default: 3000 }
+        counts_occupancy: { type: boolean, default: false }
+
+    AccessScheduleSlot:
+      type: object
+      required: [weekday, start_time, end_time]
+      properties:
+        weekday: { type: integer, minimum: 0, maximum: 6, description: 0 = 周日 }
+        start_time: { type: string, example: '08:00:00' }
+        end_time: { type: string, example: '18:00:00' }
+        is_cross_day: { type: boolean, default: false }
+
+    AccessSchedule:
+      type: object
+      properties:
+        schedule_id: { type: integer }
+        schedule_code: { type: string, example: SCHEDULE_OFFICE_HOURS }
+        schedule_name: { type: string, example: 办公时段 08:00-18:00 }
+        description: { type: string, nullable: true }
+        is_active: { type: boolean }
+        slots:
+          type: array
+          items: { $ref: '#/components/schemas/AccessScheduleSlot' }
+        version: { type: integer }
+
+    CreateAccessScheduleRequest:
+      type: object
+      required: [schedule_code, schedule_name]
+      properties:
+        schedule_code: { type: string }
+        schedule_name: { type: string }
+        description: { type: string }
+        is_active: { type: boolean, default: true }
+        slots:
+          type: array
+          items: { $ref: '#/components/schemas/AccessScheduleSlot' }
+
+    UpdateAccessScheduleRequest:
+      allOf:
+        - $ref: '#/components/schemas/CreateAccessScheduleRequest'
+        - type: object
+          required: [version]
+          properties:
+            version: { type: integer, description: 与 DB 当前版本不一致回 9006 }
+
+    # ---- 管理员账号治理 ----
+    AdminRole:
+      type: object
+      properties:
+        role_id: { type: integer }
+        role_code: { type: string, example: ROLE_HR_MANAGER }
+        role_name: { type: string, example: 人资考勤主管 }
+        description: { type: string, nullable: true }
+        permissions:
+          type: array
+          description: 权限码数组，封闭值域；SUPER_ADMIN 以 ALL_PERMISSIONS 表示全量
+          items: { type: string, example: USER_READ }
+        is_system_builtin: { type: boolean, description: 'true 表示系统内建角色，禁止删除且不可修改权限码' }
+
+    AdminUserSummary:
+      type: object
+      properties:
+        admin_id: { type: integer }
+        username: { type: string }
+        full_name: { type: string }
+        email: { type: string }
+        role_code: { type: string, example: ROLE_HR_MANAGER }
+        linked_user_id: { type: string, nullable: true, description: 内部员工兼任时的工号；外部厂商为 null }
+        is_active: { type: boolean }
+        mfa_enabled: { type: boolean }
+        expires_at: { type: string, format: date-time, nullable: true }
+        last_login_at: { type: string, format: date-time, nullable: true }
+        days_remaining: { type: integer, nullable: true, description: 距 expires_at 的剩余天数；null = 永久 }
+        session_version: { type: integer, description: 用作 OCC 版本号 }
+
+    AdminUserDetail:
+      allOf:
+        - $ref: '#/components/schemas/AdminUserSummary'
+        - type: object
+          properties:
+            data_scopes:
+              type: array
+              items: { $ref: '#/components/schemas/DataScope' }
+            password_changed_at: { type: string, format: date-time, nullable: true }
+            must_change_password: { type: boolean }
+            locked_until: { type: string, format: date-time, nullable: true }
+
+    AuditLogEntry:
+      type: object
+      properties:
+        log_id: { type: integer }
+        admin_id: { type: integer }
+        username: { type: string, description: 操作当时的账号快照（账号日后被删亦保留） }
+        client_ip: { type: string }
+        action_type: { type: string, enum: [CREATE, UPDATE, DELETE, REMOTE_UNLOCK, DOOR_MODE, EXPORT, PWD_CHANGE, LOCKOUT] }
+        target_module: { type: string, enum: [USERS, DOORS, SCHEDULES, PERMISSIONS, SECURITY_POLICY] }
+        target_id: { type: string, nullable: true, example: EMP-10023 }
+        before_state: { type: object, nullable: true, description: 修改前快照；密码与人脸特征不落此栏 }
+        after_state: { type: object, nullable: true }
+        status_code: { type: integer, example: 200 }
+        error_message: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    DataScope:
+      type: object
+      properties:
+        scope_type: { type: string, enum: [ALL, SITE, DEPARTMENT] }
+        scope_value: { type: string, nullable: true, description: 'scope_type = ALL 时须为 null' }
+
+    CreateAdminUserRequest:
+      type: object
+      required: [username, full_name, email, role_code]
+      properties:
+        username: { type: string }
+        full_name: { type: string }
+        email: { type: string }
+        role_code: { type: string }
+        linked_user_id: { type: string, nullable: true }
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 外部厂商账号必填（linked_user_id 为 null 时），建议 7 或 30 天
+        data_scopes:
+          type: array
+          items: { $ref: '#/components/schemas/DataScope' }
+        enforce_mfa: { type: boolean, default: false }
+
+    UpdateAdminUserRequest:
+      type: object
+      required: [session_version]
+      properties:
+        full_name: { type: string }
+        email: { type: string }
+        role_code: { type: string }
+        is_active: { type: boolean }
+        expires_at: { type: string, format: date-time, nullable: true, description: 传入新的到期时间即等同「展延」 }
+        data_scopes:
+          type: array
+          items: { $ref: '#/components/schemas/DataScope' }
+        session_version: { type: integer, description: 与 DB 当前值不一致回 9006 }
+
+    # ---- 系统运维 ----
+    SystemStatus:
+      type: object
+      properties:
+        service_name: { type: string, example: MS-5T18 Core ACS Service }
+        service_state: { type: string, enum: [RUNNING, STOPPED, RESTARTING] }
+        uptime_sec: { type: integer }
+        resident_memory_mb:
+          type: number
+          format: double
+          description: 当前统一取 58.4（推算值），实测后回填
+        listen_http_port: { type: integer, example: 8080 }
+        listen_mqtt_port: { type: integer, example: 8883 }
+        db_path: { type: string, example: 'C:\ProgramData\MSI\ACS\data\acs.db' }
+        db_size_bytes: { type: integer }
+        wal_size_bytes: { type: integer }
+        cache_size_mb: { type: integer, example: 64 }
+        cache_hit_ratio: { type: number, format: double, example: 0.994 }
+        integrity_check: { type: string, enum: [OK, FAILED, NOT_RUN] }
+
+    RestoreResult:
+      type: object
+      properties:
+        dry_run: { type: boolean }
+        integrity_check: { type: string, enum: [OK, FAILED] }
+        schema_version: { type: string, nullable: true }
+        backup_created: { type: string, nullable: true, description: 还原前自动生成的保护性备份文件名 }
+        restored: { type: boolean }
+        restart_required: { type: boolean }
+
+    # ---- 隐私双钥 ----
+    DecryptRequest:
+      type: object
+      properties:
+        request_id: { type: string, example: PRV-20261109-001 }
+        requested_by_admin: { type: string }
+        target_type: { type: string, enum: [PERSON_ID, PHOTO_SEARCH, PSEUDO_ANONYMOUS] }
+        target_identifier: { type: string }
+        query_time_start: { type: string, format: date-time }
+        query_time_end: { type: string, format: date-time }
+        justification_reason: { type: string }
+        approval_status: { type: string, enum: [PENDING, APPROVED, REJECTED, EXPIRED] }
+        approved_by_officer: { type: string, nullable: true }
+        approved_at: { type: string, format: date-time, nullable: true }
+        is_deidentified_view: { type: boolean, description: 'true = 当前仅能看到打码版本' }
+        created_at: { type: string, format: date-time }
+
+    CreateDecryptRequestRequest:
+      type: object
+      required: [target_type, target_identifier, query_time_start, query_time_end, justification_reason]
+      properties:
+        target_type: { type: string, enum: [PERSON_ID, PHOTO_SEARCH, PSEUDO_ANONYMOUS] }
+        target_identifier: { type: string }
+        query_time_start: { type: string, format: date-time }
+        query_time_end: { type: string, format: date-time }
+        justification_reason: { type: string, minLength: 10, description: 合法事由，少于 10 字一律拒绝 }
+
+    # ---- 全局搜索 ----
+    SearchHit:
+      type: object
+      properties:
+        kind: { type: string, enum: [USER, DOOR, DEVICE, DEPARTMENT, INVITATION] }
+        id: { type: string, example: EMP-10023 }
+        title: { type: string, example: 王小明 }
+        subtitle: { type: string, nullable: true, example: 研发部 · 启用 }
+        score: { type: number, format: double, description: 相关度，降序返回 }
