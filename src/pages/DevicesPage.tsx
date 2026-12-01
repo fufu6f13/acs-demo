@@ -262,7 +262,7 @@ function ClaimForm({
       <form className="acs-form mt-5" onSubmit={submit}>
         <fieldset disabled={busy} className="space-y-4">
           <label className="acs-label">
-            动态 PIN *
+            动态 PIN <span className="text-danger">*</span>
             <input
               className="acs-control"
               type="password"
@@ -312,7 +312,7 @@ function ClaimForm({
           {role === "DOOR_READER" && (
             <>
               <label className="acs-label">
-                门点代号 *
+                门点代号 <span className="text-danger">*</span>
                 <input
                   className="acs-control"
                   required
@@ -321,7 +321,7 @@ function ClaimForm({
                 />
               </label>
               <label className="acs-label">
-                门点名称 *
+                门点名称 <span className="text-danger">*</span>
                 <input
                   className="acs-control"
                   required
@@ -350,7 +350,7 @@ function ClaimForm({
               </label>
               {exit !== "BUTTON_REX" && (
                 <label className="acs-label">
-                  出门设备 MAC *
+                  出门设备 MAC <span className="text-danger">*</span>
                   <input
                     className="acs-control"
                     required
@@ -593,7 +593,7 @@ function QRForm({
                   </select>
                 </label>
                 <label className="acs-label">
-                  验证凭证 *
+                  验证凭证 <span className="text-danger">*</span>
                   <input
                     className="acs-control"
                     type="password"
