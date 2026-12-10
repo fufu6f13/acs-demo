@@ -24,6 +24,8 @@ export default {
         danger: "var(--color-danger)",
         warning: "var(--color-warning)",
         success: "var(--color-success)",
+        overlay: "var(--color-overlay)",
+        "qr-background": "var(--color-qr-background)",
         'theme-icon': 'var(--color-theme-icon)',
       },
 

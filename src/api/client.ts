@@ -8,10 +8,11 @@ export const apiClient = createClient<paths>({
 
 export class ApiError extends Error {
   readonly status: number;
-
-  constructor(message: string, status: number) {
+  readonly code: number | undefined;
+  constructor(message: string, status: number, code?: number) {
     super(message);
     this.status = status;
+    this.code = code;
     this.name = "ApiError";
   }
 }
@@ -61,7 +62,11 @@ export async function callApi<T>(
       typeof payload?.request_id === "string" && payload.request_id
         ? `（请求编号：${payload.request_id}）`
         : "";
-    throw new ApiError(`${message}${requestId}`, response.status);
+    throw new ApiError(
+      `${message}${requestId}`,
+      response.status,
+      payload?.status_code,
+    );
   }
   return data?.data ?? null;
 }

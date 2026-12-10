@@ -13,8 +13,12 @@ import {
   type FormEvent,
 } from "react";
 import DevicesPage from "./pages/DevicesPage";
+import UsersPage from "./pages/UsersPage";
+import MonitorDashboard from "./pages/MonitorDashboard";
+import AttendancePage from "./pages/AttendancePage";
 import AppShell from "./layouts/AppShell";
 import Navigation from "./layouts/Navigation";
+
 import {
   navigationConfig,
   canViewPage,
@@ -41,7 +45,10 @@ type Session = {
   idleMinutes: number | null;
 };
 const pageComponents: Partial<Record<NavigationItem, typeof DevicesPage>> = {
+  monitor: MonitorDashboard,
   doors: DevicesPage,
+  users: UsersPage,
+  attendance: AttendancePage,
 };
 
 export default function App() {

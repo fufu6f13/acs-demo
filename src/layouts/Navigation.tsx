@@ -139,7 +139,7 @@ export default function Navigation({
             type="button"
             aria-label={theme === "dark" ? "切换为浅色模式" : "切换为深色模式"}
             title={theme === "dark" ? "浅色模式" : "深色模式"}
-            className="acs-btn-outline h-11 w-11 px-0"
+            className="acs-btn-outline !bg-transparent h-11 w-11 px-0"
             onClick={onToggleTheme}
           >
             {theme === "dark" ? (
@@ -175,7 +175,7 @@ export default function Navigation({
             type="button"
             aria-label="退出登录"
             title="退出登录"
-            className="acs-btn-outline h-11 w-11 px-0"
+            className="acs-btn-outline !bg-transparent h-11 w-11 px-0"
             disabled={busy}
             onClick={onLogout}
           >

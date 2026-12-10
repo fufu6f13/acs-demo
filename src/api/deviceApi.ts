@@ -2,6 +2,51 @@ import { apiClient, callApi } from "./client";
 import type { components, operations } from "./generated/schema";
 export type Candidate = components["schemas"]["DeviceCandidate"];
 export type Device = components["schemas"]["DeviceSummary"];
+
+export type CreateDoorRequest = components["schemas"]["CreateDoorRequest"];
+export type UpdateDoorRequest = components["schemas"]["UpdateDoorRequest"];
+
+export function listDoors(token: string | undefined, signal?: AbortSignal) {
+  return callApi<Door[]>(() =>
+    apiClient.GET("/doors", { ...options(token, signal) }),
+  );
+}
+export function getDoor(
+  token: string | undefined,
+  doorId: number,
+  signal?: AbortSignal,
+) {
+  return callApi<Door>(() =>
+    apiClient.GET("/doors/{door_id}", {
+      ...options(token, signal),
+      params: { path: { door_id: doorId } },
+    }),
+  );
+}
+type DoorCreateData = NonNullable<
+  operations["createDoor"]["responses"][200]["content"]["application/json"]["data"]
+>;
+export function createDoor(token: string | undefined, body: CreateDoorRequest) {
+  if (!token) throw new Error("请正式登录后新增门点。");
+  return callApi<DoorCreateData>(() =>
+    apiClient.POST("/doors", { ...options(token), body }),
+  );
+}
+export function updateDoor(
+  token: string | undefined,
+  doorId: number,
+  body: UpdateDoorRequest,
+) {
+  if (!token) throw new Error("请正式登录后编辑门点。");
+  return callApi<unknown>(() =>
+    apiClient.PUT("/doors/{door_id}", {
+      ...options(token),
+      params: { path: { door_id: doorId } },
+      body,
+    }),
+  );
+}
+export type Door = components["schemas"]["Door"];
 type Data<
   K extends "listDevices" | "createBatchClaimQR" | "createDeviceMaintenanceQR",
 > = NonNullable<
@@ -32,6 +77,45 @@ export function listDevices(
     }),
   );
 }
+export async function listAvailableDoorDevices(
+  token: string | undefined,
+  signal?: AbortSignal,
+) {
+  const items: Device[] = [];
+  const seen = new Set<string>();
+  let total = Number.POSITIVE_INFINITY;
+  let page = 1;
+  const pageSize = 200;
+
+  while (items.length < total) {
+    const result = await listDevices(
+      token,
+      { device_role: "DOOR_READER", page, page_size: pageSize },
+      signal,
+    );
+    if (!Array.isArray(result?.items))
+      throw new Error("设备列表响应格式异常。");
+    const pageItems = result.items;
+    const before = items.length;
+    for (const device of pageItems) {
+      if (!device.device_mac || seen.has(device.device_mac)) continue;
+      seen.add(device.device_mac);
+      items.push(device);
+    }
+    total = result.total ?? items.length;
+    if (!pageItems.length || items.length === before) {
+      if (items.length < total)
+        throw new Error("设备分页响应异常，请刷新后重试。");
+      break;
+    }
+    page += 1;
+  }
+
+  return items.filter(
+    (device) => device.device_role === "DOOR_READER" && device.door_id == null,
+  );
+}
+
 export function listCandidates(
   token: string | undefined,
   signal?: AbortSignal,

@@ -190,8 +190,8 @@ export interface paths {
         };
         /**
          * 查询人员绑定的全部通行凭证
-         * @description 人脸不回传明文或特征本体，仅回传 `cred_value`（特征的 SHA-256）与 `key_version`；
-         *     `key_material_enc` 永不出后端。
+         * @description 人脸不回传明文或特征本体，仅回传 `cred_value`（**特征指纹**，`HMAC-SHA256` 的 64 位 hex）、`feature_fingerprint`（同值）与 `feature_key_version`；
+         *     `feature_ciphertext` 与 `key_material_enc` 永不出后端。
          */
         get: operations["listCredentials"];
         put?: never;
@@ -245,7 +245,7 @@ export interface paths {
          *
          *     **导出范围**（`data` 结构见 `PrivacyExportPayload`）：
          *     - `user`：`users` 表的身份与联络字段（含 `consent_signed_at`、`biometric_opt_out`）；
-         *     - `credentials`：凭证**类型/状态/脱敏值**；人脸仅回 SHA-256，卡号按前 6 后 4 掩码，
+         *     - `credentials`：凭证**类型/状态/脱敏值**；人脸仅回特征指纹（HMAC-SHA256），卡号按前 6 后 4 掩码，
          *       `key_material_enc`、特征本体与 PIN 哈希**永不导出**；
          *     - `events`：`from`/`to` 区间内的通行明细（`timestamp`、`door_id`、`direction`、
          *       `verify_result`、`cred_type`）；抓拍影像仅给 `snapshot_path` 引用，不内嵌二进制。
@@ -518,7 +518,7 @@ export interface paths {
          *
          *     事件类型（`event:` 字段）：
          *     - `candidate_added`：新设备首次被 browse 到；
-         *     - `candidate_updated`：`ip_address` / `firmware_ver` / `is_registered` / `last_seen_at` 变化；
+         *     - `candidate_updated`：`ip_address` / `firmware_ver` / `is_registered` / `is_reachable` / `last_seen_at` 变化；
          *     - `candidate_removed`：收到 Goodbye（TTL=0）或超时下线。
          *
          *     事件窗过期不做补放：服务端回 `410`，客户端重新取全量快照。
@@ -1650,8 +1650,12 @@ export interface components {
         CredentialSummary: {
             cred_id?: number;
             cred_type?: components["schemas"]["CredType"];
-            /** @description 卡号 / 车牌 / 特征 Hash；人脸不回传明文 */
+            /** @description 卡号 / 车牌 / 特征指纹（HMAC-SHA256）；人脸不回传明文 */
             cred_value?: string;
+            /** @description 仅 FACE：特征指纹（与 cred_value 同值），供对账与查重 */
+            feature_fingerprint?: string | null;
+            /** @description 仅 FACE：特征密文 DEK 版本；feature_ciphertext 永不回传 */
+            feature_key_version?: number | null;
             /**
              * @description 仅 CARD 有意义
              * @enum {string}
@@ -1699,7 +1703,7 @@ export interface components {
                 /** Format: date-time */
                 updated_at?: string;
             };
-            /** @description 仅类型 / 状态 / 脱敏值；人脸为特征 SHA-256，卡号前 6 后 4 掩码 */
+            /** @description 仅类型 / 状态 / 脱敏值；人脸为特征指纹（HMAC-SHA256），卡号前 6 后 4 掩码 */
             credentials?: {
                 cred_type?: components["schemas"]["CredType"];
                 status?: components["schemas"]["CredStatus"];
@@ -2355,7 +2359,12 @@ export interface components {
             firmware_ver?: string | null;
             /** @description false 表示浏览到但尚未在 doors / devices 中登记 */
             is_registered?: boolean;
-            /** @description 依据设备认领长轮询的 last_seen_at 与 MQTT 会话状态判断 */
+            /**
+             * @description 发现层可达性：候选快取在 `reachable_window_sec`（默认 120 秒）内仍收到该设备的
+             *     mDNS 公告或 `POST /provision/claim` 上报即视为可达。
+             *     仅表示「服务器最近还能收到该设备的包」，不代表已建档，也不代表 MQTT 会话在线；
+             *     已纳管设备的在线状态以 `GET /devices` 的 `status` 为准，两者不可合并。
+             */
             is_reachable?: boolean;
             /**
              * @description `MDNS`：正常流程（常驻 browse）；`RESCAN`：排障补扫时追加。
@@ -2372,7 +2381,7 @@ export interface components {
             first_seen_at?: string;
             /**
              * Format: date-time
-             * @description 最近一次收到广告或认领轮询的时刻
+             * @description 最近一次收到 mDNS 公告或认领长轮询上报的时刻（两者较新者）
              */
             last_seen_at?: string;
             /**
@@ -2408,7 +2417,7 @@ export interface components {
             occurred_at: string;
             /** @description 变更后的完整倅选快照；candidate_removed 时为移除前的最后一份 */
             candidate?: components["schemas"]["DeviceCandidate"];
-            /** @description 仅 `candidate_updated` 时出现，例如 ["ip_address","last_seen_at"] */
+            /** @description 仅 `candidate_updated` 时出现，例如 ["ip_address","is_reachable","last_seen_at"] */
             changed_fields?: string[];
         };
         DeviceRescanRequest: {
@@ -4813,13 +4822,15 @@ export interface operations {
                                 cred_id?: number;
                                 user_id?: string;
                                 cred_type?: components["schemas"]["CredType"];
-                                /** @description 卡号 / 车牌 / 特征 SHA-256；人脸不回传明文 */
+                                /** @description 卡号 / 车牌 / 特征指纹（HMAC-SHA256 64 位 hex）；人脸不回传明文 */
                                 cred_value?: string;
                                 /**
                                  * Format: byte
-                                 * @description 人脸 2048B 特征密文（Base64），以 key_version 对应密钥解密
+                                 * @description 人脸 2048B 特征密文（Base64，对应 credentials.feature_ciphertext，布局 nonce‖ct‖tag），以 feature_key_version 对应的 DEK 解密
                                  */
                                 feature_blob?: string | null;
+                                /** @description 特征 DEK 版本（与 DESFire key_version 无关） */
+                                feature_key_version?: number | null;
                                 key_version?: number | null;
                                 /** Format: date-time */
                                 valid_start?: string | null;

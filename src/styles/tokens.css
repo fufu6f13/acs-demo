@@ -14,6 +14,8 @@
     --color-danger: #b91c1c;
     --color-warning: #f59e0b;
     --color-success: #10b981;
+    --color-overlay: #00000080;
+    --color-qr-background: #ffffff;
     --shadow-card: 0 18px 45px #0f172a24;
     --background-login: url('../assets/login_bg.jpg');
     --color-theme-icon: #f8fafc;
@@ -30,8 +32,8 @@
     --color-surface: #1e293b;
     --color-muted: #334155;
     --color-primary: #f8fafc;
-    --color-secondary: #e2e8f0;
-    --color-border: #334155;
+    --color-secondary: #94a3b8;
+    --color-border: #475569;
     /* --color-sidebar-border: #222222; */
     --color-danger: #ef4444;
     --shadow-card: 0 18px 45px #0f172a66;

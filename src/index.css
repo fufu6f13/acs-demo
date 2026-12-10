@@ -25,20 +25,51 @@
     @apply rounded-xl border border-border bg-surface shadow-card;
   }
 
+  /* 业务页面统一容器及标题栏；登录页继续使用原有样式。 */
+  .acs-page {
+    @apply min-w-0 p-4;
+  }
+
   .acs-panel-header {
-    @apply mb-6 border-b border-border pb-4;
+    @apply flex min-h-[53px] flex-wrap items-center gap-3 border-b border-border pb-2 sm:min-h-[45px];
+  }
+
+  .acs-title {
+    @apply text-lg font-semibold;
+  }
+
+  /* 页签保留底部选中线，与普通标题栏使用相同的最小高度。 */
+  .acs-panel-header-tabs {
+    @apply items-end pb-0;
+  }
+
+  .acs-drawer-header {
+    @apply mb-4 flex items-center justify-between border-b border-border pb-3;
   }
 
   .acs-control {
     @apply h-11 w-full min-w-0 rounded-md border border-border bg-app px-3 py-2.5 text-base text-primary placeholder:text-secondary sm:text-sm;
   }
 
+  .acs-drawer .acs-control:not([type="file"]) {
+    @apply sm:h-9 sm:py-1;
+  }
+
+  .acs-drawer .acs-label>.acs-control {
+    @apply mt-1;
+  }
+
+  /* 所有业务下拉框统一为直角，沿用控件的颜色及焦点样式。 */
+  /* select.acs-control {
+    @apply rounded-none;
+  } */
+
   .acs-btn-primary {
-    @apply inline-flex min-h-11 items-center justify-center rounded-md bg-accent px-4 py-3 font-semibold text-on-accent transition-opacity hover:opacity-90;
+    @apply inline-flex h-9 items-center justify-center rounded-md bg-accent px-2.5 py-0 text-sm font-semibold text-on-accent transition-opacity hover:opacity-90;
   }
 
   .acs-btn-outline {
-    @apply inline-flex min-h-11 items-center justify-center rounded-md border-border px-3 py-2 text-sm text-primary hover:bg-muted;
+    @apply inline-flex h-9 items-center justify-center rounded-md border-border bg-muted px-2.5 py-0 text-sm font-semibold text-primary transition-opacity hover:opacity-80;
   }
 
   .acs-password-field {
@@ -144,7 +175,13 @@
   }
 
   .acs-filter-bar {
-    @apply grid gap-3 py-4 sm:grid-cols-2 xl:grid-cols-5;
+    @apply grid gap-3 py-4 sm:grid-cols-2;
+  }
+
+  @screen xl {
+    .acs-filter-bar {
+      grid-template-columns: repeat(4, minmax(0, 220px)) minmax(max-content, 1fr);
+    }
   }
 
   .acs-filter-bar .acs-control {
@@ -153,11 +190,11 @@
 
   .acs-filter-bar .acs-btn-primary,
   .acs-filter-bar .acs-btn-outline {
-    @apply sm:h-9 sm:min-h-9 sm:py-1;
+    @apply h-11 min-h-11 sm:h-9 sm:min-h-9 sm:py-1;
   }
 
   .acs-filter-actions {
-    @apply flex items-center justify-end gap-2;
+    @apply flex flex-wrap items-center justify-end gap-2;
   }
 
   /* 公共刷新按钮 */
@@ -179,6 +216,65 @@
 
   .acs-data-table td {
     @apply border-b border-border p-3 align-middle;
+  }
+
+  /* 公共分页：沿用 ACS 主题，窄屏允许换行。 */
+  .acs-pagination {
+    @apply mt-3;
+  }
+
+  .acs-pagination-row {
+    @apply flex flex-wrap items-center gap-x-4 gap-y-2 text-sm;
+  }
+
+  .acs-page-size-label {
+    @apply inline-flex shrink-0 items-center gap-2 whitespace-nowrap;
+  }
+
+  .acs-page-size {
+    @apply h-9 min-h-9 w-[80px] shrink-0 px-2 py-1 text-sm;
+  }
+
+  .acs-page-summary {
+    @apply whitespace-nowrap text-secondary tabular-nums;
+  }
+
+  .acs-page-nav {
+    @apply ml-auto inline-flex max-w-full items-center overflow-x-auto rounded-md tabular-nums;
+  }
+
+  .acs-page-btn,
+  .acs-page-gap {
+    @apply inline-flex h-9 min-w-9 shrink-0 items-center justify-center whitespace-nowrap rounded-none border border-border bg-muted px-2.5 text-sm font-normal text-primary;
+  }
+
+  .acs-page-nav>*+* {
+    @apply border-l-0;
+  }
+
+  .acs-page-btn:first-child {
+    @apply rounded-l-md;
+  }
+
+  .acs-page-btn:last-child {
+    @apply rounded-r-md;
+  }
+
+  .acs-page-btn:not(:disabled):hover {
+    @apply text-accent;
+  }
+
+  .acs-page-btn[aria-current='page'],
+  .acs-page-btn[aria-current='page']:hover {
+    @apply border-accent bg-accent text-on-accent;
+  }
+
+  .acs-page-gap {
+    @apply font-normal text-secondary;
+  }
+
+  .acs-page-btn:focus-visible {
+    outline-offset: -2px;
   }
 
   .acs-status {
@@ -203,11 +299,15 @@
   }
 
   .acs-detail-grid dt {
-    @apply mb-1 text-secondary;
+    @apply mb-1 text-[13px] font-normal text-secondary;
+  }
+
+  .acs-detail-grid dd {
+    @apply text-sm font-normal text-primary;
   }
 
   .acs-qr {
-    @apply mx-auto flex w-fit max-w-full justify-center bg-white p-4;
+    @apply mx-auto flex w-fit max-w-full justify-center bg-qr-background p-4;
   }
 
   .acs-qr svg {
