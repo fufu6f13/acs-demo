@@ -1,4 +1,5 @@
-import { ApiError } from "../api/client";
+import { useTranslation } from "react-i18next";
+import { ApiError, getErrorText } from "../api/client";
 import type { SearchHit, DoorSummary } from "../api/shellApi";
 import {
   useEffect,
@@ -7,6 +8,8 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+
+type ShellMessage = { key: string } | Error | null;
 
 type NavigationControls = {
   collapsed: boolean;
@@ -17,7 +20,8 @@ type NavigationControls = {
 type AppShellProps = {
   children: ReactNode;
   navigation: (controls: NavigationControls) => ReactNode;
-  breadcrumb?: string;
+  // breadcrumb?: string;
+  breadcrumb?: readonly string[];
   headerActions?: ReactNode;
   siteLabel?: string;
   timezoneLabel?: string;
@@ -44,6 +48,7 @@ export default function AppShell({
   onUnauthorized,
   onOpenAlerts,
 }: AppShellProps) {
+  const { t } = useTranslation();
   const [isMobileNavigationOpen, setIsMobileNavigationOpen] = useState(false);
   const [isDesktopNavigationCollapsed, setIsDesktopNavigationCollapsed] =
     useState(false);
@@ -51,12 +56,26 @@ export default function AppShell({
   const [isSearchActive, setIsSearchActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
-  const [searchMessage, setSearchMessage] = useState("");
+  const [searchMessage, setSearchMessage] = useState<ShellMessage>(null);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [alerts, setAlerts] = useState<DoorSummary[]>([]);
-  const [alertsMessage, setAlertsMessage] = useState("");
+  const [alertsMessage, setAlertsMessage] = useState<ShellMessage>(null);
   const searchRequest = useRef<AbortController | null>(null);
   const alertRequest = useRef<AbortController | null>(null);
+  const alertButtonRef = useRef<HTMLButtonElement>(null);
+  const alertPanelRef = useRef<HTMLElement>(null);
+
+  // 固定提示保存翻译 Key；API 错误保留完整对象，渲染时统一翻译。
+  function renderMessage(message: ShellMessage) {
+    if (!message) return "";
+
+    return message instanceof Error ? getErrorText(t, message) : t(message.key);
+  }
+
+  function closeAlerts() {
+    setAlertsOpen(false);
+    alertRequest.current?.abort();
+  }
   useEffect(
     () => () => {
       searchRequest.current?.abort();
@@ -64,6 +83,30 @@ export default function AppShell({
     },
     [],
   );
+  useEffect(() => {
+    if (!alertsOpen) return;
+
+    function handlePointerDown(event: PointerEvent) {
+      const target = event.target;
+
+      if (!(target instanceof Node)) return;
+
+      if (
+        alertPanelRef.current?.contains(target) ||
+        alertButtonRef.current?.contains(target)
+      ) {
+        return;
+      }
+
+      closeAlerts();
+    }
+
+    document.addEventListener("pointerdown", handlePointerDown);
+
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+    };
+  }, [alertsOpen]);
   const mobileNavigationButtonRef = useRef<HTMLButtonElement>(null);
   const desktopSearchInputRef = useRef<HTMLInputElement>(null);
   const mobileSearchInputRef = useRef<HTMLInputElement>(null);
@@ -107,7 +150,8 @@ export default function AppShell({
       if (event.key === "Escape") {
         setIsMobileSearchOpen(false);
         setIsSearchActive(false);
-        setAlertsOpen(false);
+        // setAlertsOpen(false);
+        closeAlerts();
         desktopSearchInputRef.current?.blur();
         mobileSearchInputRef.current?.blur();
       }
@@ -125,24 +169,28 @@ export default function AppShell({
     const controller = new AbortController();
     searchRequest.current = controller;
     setHits([]);
-    setSearchMessage("正在搜索…");
+    setSearchMessage({ key: "shell.searching" });
     setIsSearchActive(true);
     try {
       const result = await onGlobalSearch(query, controller.signal);
       if (controller.signal.aborted) return;
-      if (!Array.isArray(result)) throw new Error("搜索响应格式异常。");
+      if (!Array.isArray(result)) {
+        setSearchMessage({ key: "shell.invalidSearchResponse" });
+        return;
+      }
       setHits(result);
-      setSearchMessage(result.length ? "" : "未找到匹配结果。");
+      setSearchMessage(result.length ? null : { key: "shell.noResults" });
     } catch (e) {
       if (controller.signal.aborted) return;
       if (e instanceof ApiError && e.status === 401) onUnauthorized?.();
-      setSearchMessage(e instanceof Error ? e.message : "搜索失败。");
+      setSearchMessage(e instanceof Error ? e : { key: "shell.searchFailed" });
     }
   }
   async function toggleAlerts() {
     if (alertsOpen) {
-      setAlertsOpen(false);
-      alertRequest.current?.abort();
+      // setAlertsOpen(false);
+      // alertRequest.current?.abort();
+      closeAlerts();
       return;
     }
     if (onOpenAlerts) {
@@ -155,20 +203,23 @@ export default function AppShell({
     const controller = new AbortController();
     alertRequest.current = controller;
     setAlerts([]);
-    setAlertsMessage("正在读取门点状态…");
+    setAlertsMessage({ key: "shell.loadingDoorStatus" });
     try {
       const result = await onLoadDoorAlerts(controller.signal);
       if (controller.signal.aborted) return;
-      if (!Array.isArray(result)) throw new Error("门点状态响应格式异常。");
+      if (!Array.isArray(result)) {
+        setAlertsMessage({ key: "shell.invalidDoorResponse" });
+        return;
+      }
       const active = result.filter(
         (d) => d.alarm_level && d.alarm_level !== "NONE",
       );
       setAlerts(active);
-      setAlertsMessage(active.length ? "" : "当前无门点告警。");
+      setAlertsMessage(active.length ? null : { key: "shell.noDoorAlerts" });
     } catch (e) {
       if (controller.signal.aborted) return;
       if (e instanceof ApiError && e.status === 401) onUnauthorized?.();
-      setAlertsMessage(e instanceof Error ? e.message : "读取失败。");
+      setAlertsMessage(e instanceof Error ? e : { key: "shell.loadFailed" });
     }
   }
 
@@ -182,7 +233,7 @@ export default function AppShell({
         className="sr-only"
         htmlFor={mobile ? "mobile-global-search" : "desktop-global-search"}
       >
-        全局搜索
+        {t("shell.globalSearch")}
       </label>
       <svg
         aria-hidden="true"
@@ -201,7 +252,7 @@ export default function AppShell({
         ref={mobile ? mobileSearchInputRef : desktopSearchInputRef}
         type="search"
         className="acs-control h-10 min-h-10 pl-9 pr-16"
-        placeholder="搜索人员、MAC、门点"
+        placeholder={t("shell.searchPlaceholder")}
         value={searchQuery}
         onFocus={() => setIsSearchActive(true)}
         onBlur={() => setIsSearchActive(false)}
@@ -209,7 +260,7 @@ export default function AppShell({
           searchRequest.current?.abort();
           setSearchQuery(event.target.value);
           setHits([]);
-          setSearchMessage("");
+          setSearchMessage(null);
           setIsSearchActive(true);
         }}
       />
@@ -218,13 +269,13 @@ export default function AppShell({
       </kbd> */}
       {isSearchActive && (
         <div className="absolute inset-x-0 top-full z-40 mt-2 border border-border bg-surface p-3 text-sm text-secondary shadow-card">
-          {searchMessage ||
+          {renderMessage(searchMessage) ||
             (!hits.length &&
               (searchQuery.trim().length < 2
-                ? "请输入至少两个字符。"
+                ? t("shell.minSearchLength")
                 : onGlobalSearch
-                  ? "按 Enter 搜索"
-                  : "请登录后搜索。"))}
+                  ? t("shell.pressEnter")
+                  : t("shell.loginToSearch")))}
           {hits.length > 0 && (
             <ul className="max-h-80 overflow-y-auto">
               {hits.map((hit, i) => (
@@ -268,20 +319,20 @@ export default function AppShell({
         <div className="fixed inset-0 z-50 lg:hidden">
           <button
             type="button"
-            aria-label="关闭导航菜单"
+            aria-label={t("shell.closeNavigation")}
             className="absolute inset-0 h-full w-full bg-primary/40"
             onClick={closeMobileNavigation}
           />
           <aside
             id="mobile-navigation"
-            aria-label="移动端导航"
+            aria-label={t("shell.mobileNavigation")}
             aria-modal="true"
             role="dialog"
             className="relative h-dvh w-[min(20rem,85vw)] overflow-y-auto border-r border-border bg-surface shadow-card"
           >
             <button
               type="button"
-              aria-label="关闭导航菜单"
+              aria-label={t("shell.closeNavigation")}
               className="absolute right-2 top-2 z-10 inline-flex h-11 w-11 items-center justify-center bg-transparent p-0 text-secondary hover:text-primary"
               onClick={closeMobileNavigation}
             >
@@ -312,7 +363,7 @@ export default function AppShell({
             <button
               ref={mobileNavigationButtonRef}
               type="button"
-              aria-label="打开导航菜单"
+              aria-label={t("shell.openNavigation")}
               aria-controls="mobile-navigation"
               aria-expanded={isMobileNavigationOpen}
               className="acs-btn-outline h-11 w-11 shrink-0 px-0 lg:hidden"
@@ -331,13 +382,50 @@ export default function AppShell({
               </svg>
             </button>
 
-            <div className="min-w-0 flex-1">
+            {/* <div className="min-w-0 flex-1">
               {breadcrumb && (
                 <nav
-                  aria-label="面包屑"
+                  aria-label={t("shell.breadcrumb")}
                   className="truncate text-sm text-secondary"
                 >
                   {breadcrumb}
+                </nav>
+              )}
+            </div> */}
+            <div className="min-w-0 flex-1">
+              {!!breadcrumb?.length && (
+                <nav aria-label={t("shell.breadcrumb")}>
+                  <ol className="acs-breadcrumb">
+                    {breadcrumb.map((label, index) => (
+                      <li
+                        key={`${index}-${label}`}
+                        className="acs-breadcrumb-item"
+                      >
+                        {index > 0 && (
+                          <svg
+                            aria-hidden="true"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.8"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <path d="m9 18 6-6-6-6" />
+                          </svg>
+                        )}
+
+                        <span
+                          title={label}
+                          aria-current={
+                            index === breadcrumb.length - 1 ? "page" : undefined
+                          }
+                        >
+                          {label}
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
                 </nav>
               )}
             </div>
@@ -348,7 +436,7 @@ export default function AppShell({
 
             <button
               type="button"
-              aria-label="打开全局搜索"
+              aria-label={t("shell.openSearch")}
               aria-expanded={isMobileSearchOpen}
               className="inline-flex h-11 w-11 shrink-0 items-center justify-center text-secondary hover:text-primary md:hidden"
               onClick={() => {
@@ -380,11 +468,15 @@ export default function AppShell({
             <button
               type="button"
               aria-label={
-                alertCount > 0 ? `查看 ${alertCount} 条未读告警` : "查看告警"
+                alertCount > 0
+                  ? t("shell.unreadAlerts", { count: alertCount })
+                  : t("shell.viewAlerts")
               }
-              title="告警"
-              className="relative inline-flex h-11 w-11 shrink-0 items-center justify-center text-secondary hover:text-primary"
+              title={t("shell.alerts")}
+              // className="relative inline-flex h-11 w-11 shrink-0 items-center justify-center text-secondary hover:text-primary"
+              className="acs-icon-btn relative"
               onClick={() => void toggleAlerts()}
+              ref={alertButtonRef}
               disabled={!onOpenAlerts && !onLoadDoorAlerts}
               aria-expanded={alertsOpen}
             >
@@ -415,31 +507,57 @@ export default function AppShell({
           </div>
           {alertsOpen && (
             <section
-              className="absolute right-4 top-full z-40 w-[min(24rem,90vw)] acs-panel p-4"
-              aria-label="当前门点告警"
+              ref={alertPanelRef}
+              className="absolute right-4 top-full z-40 w-[min(19rem,90vw)] acs-panel p-3"
+              aria-label={t("shell.currentDoorAlerts")}
             >
-              <h2 className="font-semibold">当前门点告警</h2>
-              <p className="text-sm text-secondary">{alertsMessage}</p>
-              <ul className="max-h-80 overflow-y-auto">
-                {alerts.map((door, i) => (
-                  <li
-                    key={door.door_id ?? i}
-                    className="border-b border-border py-2 text-sm"
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  {alertsMessage && (
+                    <p className="text-sm text-secondary">
+                      {renderMessage(alertsMessage)}
+                    </p>
+                  )}
+
+                  {alerts.length > 0 && (
+                    <ul className="max-h-80 overflow-y-auto">
+                      {alerts.map((door, i) => (
+                        <li
+                          key={door.door_id ?? i}
+                          className="border-b border-border py-2 text-sm last:border-b-0"
+                        >
+                          {door.door_name ?? door.door_code ?? "—"} ·{" "}
+                          {door.alarm_level}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  // className="flex h-5 w-5 shrink-0 items-center justify-center text-secondary hover:text-primary"
+                  className="acs-icon-btn acs-close-btn"
+                  aria-label={t("shell.closeAlerts")}
+                  // onClick={() => {
+                  //   setAlertsOpen(false);
+                  //   alertRequest.current?.abort();
+                  // }}
+                  onClick={closeAlerts}
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="h-4 w-4"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    aria-hidden="true"
                   >
-                    {door.door_name ?? door.door_code ?? "—"} ·{" "}
-                    {door.alarm_level}
-                  </li>
-                ))}
-              </ul>
-              <button
-                className="acs-btn-outline"
-                onClick={() => {
-                  setAlertsOpen(false);
-                  alertRequest.current?.abort();
-                }}
-              >
-                关闭
-              </button>
+                    <path d="m6 6 12 12M18 6 6 18" />
+                  </svg>
+                </button>
+              </div>
             </section>
           )}
           {isMobileSearchOpen && (

@@ -11,10 +11,16 @@ import zhTW from "./locales/zh-TW.json";
 const resources = {
   "zh-CN": { translation: zhCN },
   "zh-TW": { translation: zhTW },
-//   en: { translation: en },
-//   ja: { translation: ja },
-//   ko: { translation: ko },
+  // en: { translation: en },
+  // ja: { translation: ja },
+  // ko: { translation: ko },
 };
+
+// 根据已注册的语言资源生成语言选择列表
+export const languages = Object.entries(resources).map(([code, resource]) => ({
+  code,
+  label: resource.translation.language,
+}));
 
 // 默认语言
 const defaultLanguage = "zh-CN";

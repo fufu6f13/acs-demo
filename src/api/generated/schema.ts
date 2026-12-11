@@ -479,6 +479,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/devices/suggest-static-ip": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 建议可用固定 IP（认领时由系统自动寻址，管理员无需手算）
+         * @description 供认领页在管理员选择「固定 IP」时调用：按现场网段比对已占用地址
+         *     （`devices.ip_address`，以及已下发但设备尚未上报的 `device_provisioning` 地址），
+         *     返回建议的空闲地址与配套网络参数。
+         *
+         *     - 只做建议、不占位；真正落库在 `POST /devices/{device_mac}/claim` 的同一事务内，
+         *       并发认领仍可能撞车（回 `409 IP_CONFLICT`），前端重新取本接口即可；
+         *     - 省略 `site_id` 时取服务器所在网段；省略 `prefix_len` 时取服务器网卡前缀；
+         *     - 同一时刻重复调用返回同一批地址（稳定排序），便于前端做二次确认。
+         */
+        get: operations["suggestStaticIp"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/devices/candidates": {
         parameters: {
             query?: never;
@@ -494,7 +521,10 @@ export interface paths {
          *
          *     - 顺序必须是「先取快照、再订阅 SSE」，否则会漏掉中间变更；
          *     - 带 `If-None-Match`（或 `etag` 查询参数）且未变更时回 `304`，不重传；
-         *     - 需要主动扫描时走排障接口 `POST /devices/candidates/rescan`，不要用本接口触发扫描。
+         *     - 需要主动扫描时走排障接口 `POST /devices/candidates/rescan`，不要用本接口触发扫描；
+         *     - 已认领设备按规范**停止发布 mDNS 公告**，停播后由 `reachable_window_sec` 超时移出候选快取，
+         *       因此待认领清单不依赖 `is_registered` 过滤；若仍收到已建档设备的公告，`is_registered=true`
+         *       仅作「设备未按规范停播」告警，不作为认领依据。
          */
         get: operations["listDeviceCandidates"];
         put?: never;
@@ -576,27 +606,63 @@ export interface paths {
          * 认领新设备并建档（动态 PIN 校验 + 写 devices/doors）
          * @description **认领 = 把「探索到但尚未登记」的设备正式纳管**，本端点在一个事务内完成：
          *
-         *     1. 校验 6 位动态 PIN——**PIN 由端侧自行产生并显示**（默认 5 分钟刷新），
+         *     1. 校验 6 位动态 PIN——**PIN 由端侧自行产生并显示**（默认 **60 秒有效期**，到期设备自行换新），
          *        服务器不签发、不下发；比对的是设备**最近一次长轮询上报**的 PIN，
-         *        且该次上报须在 **60 秒内**（超窗回 `409 PIN_STALE`）；
+         *        且该次上报须在 **60 秒内**（超窗回 `409 PIN_STALE`）。
+         *        设备每轮长轮询（≤25 s）都会上报当前 PIN，服务器只保留最新一份；
          *     2. 二次校验 mDNS TXT 的 `uid` 与设备证书 URI SAN 的 `device_uid` 一致，防伪造广播冒领；
          *     3. 写 `devices`（设备本体，`status` 初始为 `OFFLINE`）；
          *     4. `device_role = DOOR_READER` 时，同事务写 `doors`（门点拓扑）。
          *
-         *     建档后本接口**同时完成下发**：把 `APPROVED`（固定 IP + 服务器地址 + `claim_id`）
-         *     放进该设备挂起中的 `POST /provision/claim` 长轮询，设备在同一请求上立即拿到设定，
-         *     再回 `POST /provision/claim/ack`（写 Flash 结果）。
+         *     建档后本接口**同时完成下发**：把 `APPROVED`（IP 设定 + 服务器地址 + `claim_id`）
+         *     放进该设备挂起中的 `POST /provision/claim` 长轮询，设备在同一请求上立即拿到结果；
+         *     **无论是否指定固定 IP，都会下发一份 `APPROVED`**（`provision_status = QUEUED`）。
          *
-         *     - `static_ip` 省略：仅建档，设备保留 DHCP 与 mDNS 广播；
-         *     - `static_ip` 给定：`provision_status = QUEUED`，回应内容以 `APPROVED` 形式经长轮询送达；
-         *       设备 ACK 后重启，改以固定 IP 连 8883 并**关闭 mDNS 广播**，最终结果由 `/status` 心跳体现。
+         *     - `static_ip` 省略：`APPROVED` 省略 `ip`（等同 `ip.mode = DHCP`）。设备保存 `CLAIMED`、
+         *       **停止 mDNS 公告**、继续 DHCP，并**略过** ACK 与重启；`DELIVERED` 即终态；
+         *     - `static_ip` 给定：`APPROVED` 携带 `ip`（`STATIC` + 地址/前缀/网关/DNS）。设备写 Flash 成功后
+         *       回 `POST /provision/claim/ack`（`result=ok`）→ 重启 → 以固定 IP 连 8883，保持停播 mDNS。
+         *       写 Flash 失败回 `result=failed`，设备**仍为 `CLAIMED` 且继续 DHCP**，不需要重新认领。
          *       本接口本身不等待设备重启。
          *
          *     设备侧若当前不在长轮询，`APPROVED` 会保留至设备下一轮取走（见 `matches` 与 `expires_at`）。
+         *     固定 IP 的建议值由 `GET /devices/suggest-static-ip` 给出，管理员无需手算。
          *
-         *     现场流程见 `Tech-POC/Business/5T18设备入网注册流程.md` §4.4 / §4.5。
+         *     现场流程见 `Tech-POC/mDNS/MS-5T18_設備發現與認領雙路線流程.md` §4.6。
          */
         post: operations["claimDevice"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/devices/{device_mac}/unclaim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @example 0080E1020304 */
+                device_mac: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 解除认领（设备回到 PENDING，恢复 mDNS 公告并重新进入待认领清单）
+         * @description 与认领相反的动作：把已纳管设备退回未认领状态，供换场、换人、重新装机或恢复原厂设置后重新认领。
+         *
+         *     - 设备侧状态由 `CLAIMED` 回到 `PENDING`，重新发布 `_ms5t18._tcp.local.` 公告；
+         *       恢复方式由设备侧决定（管理员操作后通知设备，或设备恢复原厂设置后自行回到 `PENDING`）；
+         *     - `purge = false`（默认）：保留 `devices` 档案与门点拓扑，只清除认领标记与 `device_provisioning` 固化记录；
+         *     - `purge = true`：删除设备档案与固化记录，`doors` 解绑该设备（门点档案保留）；
+         *     - `revoke_cert = true`（默认）：吊销设备证书，现有 mTLS 会话立即失效，重新认领需重新签发；
+         *     - `revoke_cert = false`：仅重置认领状态，同一台设备可带原证书重新认领；
+         *     - 高危动作，须 `POST /auth/step-up` 并带 `X-Step-Up-Token`；写 `admin_operation_logs`
+         *       （`target_module='DEVICES'`, `action_type='DELETE'`）。
+         */
+        post: operations["unclaimDevice"];
         delete?: never;
         options?: never;
         head?: never;
@@ -743,19 +809,24 @@ export interface paths {
          * @description 生成 ICD §8.7 `MSI1|C|...` 形式的 QR 字符串，供**跨 VLAN / mDNS 不可用**的现场批次装机使用：
          *
          *     ```text
-         *     MSI1|C|<host:port>|<ca_fp_hex>|<batch_token>|<exp_unix_s>
+         *     MSI1|C|<host:port>|<spki_fp_hex>|<batch_token>|<exp_unix_s>
          *     ```
          *
+         *     - `<spki_fp_hex>`：服务器证书**公钥（SPKI）SHA-256**，64 位十六进制；设备据此固定校验 TLS
+         *       公钥指纹，防中间人（不可用 CA 名称或 8 位短指纹代替）；
          *     - 明文 `batch_token` **只在本响应返回一次**，服务器只存 SHA-256（`batch_claim_tokens.token_hash`）；
          *     - `max_devices` 为本次配额，设备每次经 `POST /provision/claim`（`claim_method=QR_BATCH`）
          *       认领时**原子扣减**；用尽或过期后令牌立即失效；
-         *     - `zone_label` 仅用于运维识别与审计，不参与鉴权；
+         *     - QR 路线**不要求设备先出现在 mDNS 候选清单**：设备凭令牌自证后由 `POST /provision/claim`
+         *       完成建档（写 `devices`、可选写入 `zone_id`、记录 `claim_source=QR_BATCH`）；
+         *       `doors` 门点拓扑由管理员事后用 `POST /doors` 补齐，或另建后绑定；
+         *     - `zone_label` 仅用于运维识别与审计，不参与鉴权；`zone_id` 才是建档时的归属区域；
          *     - QR 内含服务器地址与令牌，**不应长期张贴**，前端应显示倒计时并在用后立即刷新/作废；
          *     - 属高危动作（一次可纳管多台设备），须 `POST /auth/step-up` 并带 `X-Step-Up-Token`；
          *     - 写 `admin_operation_logs`（`target_module='DEVICES'`, `action_type='CREATE'`）。
          *
-         *     与 mDNS 认领的关系：两条通道**并存**，同网段仍默认走「mDNS 发现 + 设备屏幕动态 PIN」。
-         *     详见 `Tech-POC/mDNS/MS-5T18_mDNS設備發現與認領銜接流程.md` §11。
+         *     与 mDNS 认领的关系：两条通道**并存、二选一**，同网段仍默认走「mDNS 发现 + 设备屏幕动态 PIN」。
+         *     详见 `Tech-POC/mDNS/MS-5T18_設備發現與認領雙路線流程.md` §5。
          */
         post: operations["createBatchClaimQR"];
         delete?: never;
@@ -809,23 +880,33 @@ export interface paths {
         put?: never;
         /**
          * 设备认领长轮询（HTTPS Long Polling，单次挂住 ≤ 25 s）
-         * @description **设备侧唯一入站通道。** 设备在 `PENDING_CLAIM` 状态每 25 秒发一次本请求，
-         *     服务器若此刻没有可交付的设定，就挂住到 25 秒才回 `pending`；一旦管理员完成
-         *     `POST /devices/{device_mac}/claim`，立即在同一请求上回 `approved` 并带上固化设定。
+         * @description **设备侧唯一入站通道。** 设备在 `PENDING` 状态每 25 秒发一次本请求，
+         *     服务器若此刻没有可交付的结果，就挂住到 25 秒才回 `pending`；一旦管理员完成
+         *     `POST /devices/{device_mac}/claim`（或设备持有效批次令牌走 `QR_BATCH` 自助建档），
+         *     立即在同一请求上回 `approved`；被管理员拒绝则回 `denied`。
          *
-         *     为什么用长轮询：设备**不开放任何入站端口**（不允许被拨入），而认领结果与固定 IP
+         *     为什么用长轮询：设备**不开放任何入站端口**（不允许被拨入），而认领结果与网络参数
          *     必须由服务器「推」给设备；长轮询让设备主动出站、服务器在同一 TCP 连接上回应，
          *     既不需要设备开埠，也不需要额外消息通道。
          *
          *     规制：
          *     - 认证：**mTLS**（设备证书 URI SAN = `device_uid`），不使用 Bearer；`security: []`；
          *     - 挂住上限 25 s（可配置），超时回 `state=pending`，设备立即发起下一轮，无退避；
-         *     - 每轮刷新候选 `last_seen_at` 与 PIN 新鲜度基准（服务器只保留最新一份 PIN）；
+         *     - 每轮上报当前 6 位 PIN（**60 秒有效**，到期设备自行换新），并刷新候选 `last_seen_at`
+         *       与 PIN 新鲜度基准（服务器只保留最新一份 PIN）；
+         *     - **认领成功一定拿得到 `approved`**：省略 `ip` 即 DHCP 分支，设备据此保存 `CLAIMED`
+         *       并略过 ACK；不得因「管理员未指定固定 IP」而只回 `409`；
+         *     - 判定顺序：先查待交付（`QUEUED`/`DELIVERED`）→ 有则回该份 `approved`（同一 `claim_id`）；
+         *       无待交付且设备已 `ACKED`/`EXPIRED` 才回 `409 ALREADY_CLAIMED`；
+         *     - `claim_method=QR_BATCH`：校验令牌、有效期与配额，通过后在**写 `devices` 行的同一事务**内
+         *       原子扣减 `used_devices`，本次即完成建档并回 `approved`（`claim_source=QR_BATCH`，
+         *       可选写入区域）；切换认领方式时原 PIN 立即失效；
          *     - 幂等：`nonce` + `claim_id` 去重；已 `approved` 未 ACK 时重复轮询**仍回同一份 `approved`**；
          *     - 同一 MAC 只允许一个挂起 waiter，新请求顶替旧请求（旧请求回 `pending`）；
          *     - 网络中断即重连重发，不视为失败。
          *
          *     响应为 `state` 判别式联合：`pending` / `approved` / `denied`，见 `ProvisionClaimResult`。
+         *     设备侧状态只有 `PENDING`、`CLAIMED` 两个值；`approved` 是长轮询结果，不是第三种设备状态。
          */
         post: operations["provisionClaim"];
         delete?: never;
@@ -845,14 +926,20 @@ export interface paths {
         put?: never;
         /**
          * 固化回执（设备写 Flash 结果回执，幂等）
-         * @description 设备收到 `approved` 后写 Flash：成功则 `result=ok` → 重启 → 以固定 IP 连 8883 并停播 mDNS；
-         *     失败则 `result=failed` 并**保留 DHCP**（不切 IP，设备仍可被再次认领）。
+         * @description **仅固定 IP 分支需要本回执。** `approved` 省略 `ip`（DHCP）时，设备保存 `CLAIMED` 后
+         *     直接略过本接口与重启。
+         *
+         *     含 `ip`（`STATIC`）时设备写 Flash：成功则 `result=ok` → 重启 → 以固定 IP 连 8883 并停播 mDNS；
+         *     失败则 `result=failed` 并**保留 DHCP**——此时**认领仍然有效**，设备维持 `CLAIMED` 且停止公告，
+         *     **不需要重新认领**，只是本次固定 IP 未生效。
          *
          *     - 幂等：同一 `claim_id` 重送一律回 `200`，服务器以 `claim_id` 去重；
          *     - ACK 前可重复收到同一份 `approved`；ACK 后进入 `ACKED`，不再下发；
-         *     - 超过 `expires_at` 未 ACK → `EXPIRED`，需管理员重新认领。
+         *     - 超过 `expires_at` 未 ACK → `EXPIRED`，需管理员重新下发；
+         *     - DHCP 分支误发本接口 → `404`（无固化记录），设备侧视为无需处理。
          *
-         *     下发状态机：`PENDING` → `APPROVED` → `DELIVERED` → `ACKED`（异常分支 `DENIED` / `EXPIRED`）。
+         *     下发状态机：`QUEUED` → `DELIVERED` →（STATIC 分支）`ACKED` / `FAILED` / `EXPIRED`；
+         *     DHCP 分支 `DELIVERED` 即终态。
          */
         post: operations["provisionClaimAck"];
         delete?: never;
@@ -971,6 +1058,42 @@ export interface paths {
         put?: never;
         /** 主动下发增量同步通知 */
         post: operations["triggerSync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sync/roster/{file}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @example 1045.bin */
+                file: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * 设备领取名册二进制包（ICD §9.1：64B 头 + N×2112B）
+         * @description `/sync/trigger` 与 MQTT `/ms5t18/{mac}/sync` 通知只携带 `download_url` 与 `sha256`，
+         *     2048B 特征向量本体由设备用本接口（HTTPS）领取，避免把数万笔特征塞进 Broker。
+         *
+         *     规制：
+         *     - 认证：**mTLS**（设备证书 `CN=MS-5T18-{MAC}` 或 URI SAN），不使用 Bearer；`security: []`；
+         *     - `file` 必须是 `{version}.bin`，且版本须等于当前名册版本（`GET /sync/status` 的 `current_version`）；
+         *       版本不符回 `409`，设备应等下一次 `/sync` 通知后再领；
+         *     - 成功响应体为 `application/octet-stream`，**不是** `ApiResponse` 封装；
+         *     - 响应头给出 `X-Roster-Version` / `X-Roster-Records` / `X-Roster-Sha256`，设备须校验哈希；
+         *     - 服务端解密特征失败或长度不符时回 `500`：此时**不产包也不发 `/sync`**，设备沿用现有名册继续放行。
+         *
+         *     包结构（大端）：`64B 文件头（Magic 0x4D533554 · 格式版本 · 笔数 · 生成时间 UTC · 记录区 SHA-256 · 保留）`
+         *     `+ N × 2112B 记录（user_id 32B · card_number 8B · role_bitmask 4B · schedule_id 2B ·`
+         *     `valid_from 4B · valid_until 4B · reserved 2B · face_feature 2048B（4×512D INT8）· user_id_crc32 4B · padding 4B）`。
+         */
+        get: operations["downloadRoster"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2348,16 +2471,25 @@ export interface components {
         };
         /**
          * @description 候选设备（后端常驻 mDNS browse 维护的快取条目）。
-         *     只描述「网络上看到的设备」，不代表已建档；`is_registered=false` 才是可认领对象。
+         *     只描述「网络上看到的设备」，不代表已建档。待认领对象 = `claim_state=PENDING` 且 `is_registered=false`。
+         *     已认领设备按规范停播 `_ms5t18._tcp.local.`，停播后由 `reachable_window_sec` 超时移出快取。
          */
         DeviceCandidate: {
             /** @example 0080E1020304 */
             device_mac?: string;
             /** @example 002B0049-32335118-30353933 */
             device_uid?: string | null;
+            /** @description mDNS TXT `name`；按规范仅 `claim=CLAIMED` 的公告携带，`PENDING` 公告不带 */
+            device_name?: string | null;
+            /**
+             * @description mDNS TXT `claim` 原值，即公告侧自报状态；未经服务端校验，不可作为建档或授权依据。
+             *     服务端认可的纳管状态以 `GET /devices` 的 `status` 与认领记录为准。
+             * @enum {string}
+             */
+            claim_state?: "PENDING" | "CLAIMED";
             ip_address?: string | null;
             firmware_ver?: string | null;
-            /** @description false 表示浏览到但尚未在 doors / devices 中登记 */
+            /** @description true = 该 MAC 已在 doors / devices 建档；已建档设备本应已停播，仍收到公告即为告警项 */
             is_registered?: boolean;
             /**
              * @description 发现层可达性：候选快取在 `reachable_window_sec`（默认 120 秒）内仍收到该设备的
@@ -2474,8 +2606,9 @@ export interface components {
         };
         ClaimDeviceRequest: {
             /**
-             * @description 设备屏幕显示的 6 位动态 PIN。**由端侧自行产生并显示**（默认 5 分钟刷新一次），
-             *     并由设备在 `POST /provision/claim` 长轮询中上报；服务器不签发、不下发。
+             * @description 设备屏幕显示的 6 位动态 PIN。**由端侧自行产生并显示**（默认 **60 秒有效期**，
+             *     到期设备自行换新），并由设备在 `POST /provision/claim` 长轮询中上报（≤25 s 一轮）；
+             *     服务器不签发、不下发，且只保留最新一份。
              *     校验时取「该设备最近一次上报值」，且该次上报须在 **60 秒内**，否则回 `409 PIN_STALE`。
              *     用于证明「操作者确实在设备现场」，防远端冒领。
              */
@@ -2495,11 +2628,15 @@ export interface components {
              */
             door?: components["schemas"]["CreateDoorRequest"];
             /**
-             * @description 给定则该次认领产生一份 `APPROVED` 下发：设备经挂起中的 `POST /provision/claim`
-             *     立即收到固定 IP + 服务器地址 + `claim_id`，写 Flash 后回 ACK → 重启 →
-             *     以固定 IP 连 8883 并关闭 mDNS 广播。
-             *     省略则仅建档，设备保留 DHCP 与广播（`provision_status = NOT_REQUESTED`）。
-             *     与其他设备冲突回 `409 IP_CONFLICT`。
+             * @description 固定 IP 地址。**无论是否给出，本次认领都会产生一份 `APPROVED` 下发**：
+             *
+             *     - 给定：`APPROVED.ip` 为 `STATIC`（含前缀与网关），设备写 Flash 后回 ACK → 重启 →
+             *       以固定 IP 连 8883，保持停播 mDNS；
+             *     - 省略或空字符串：`APPROVED` 省略 `ip`（等同 DHCP），设备保存 `CLAIMED`、继续 DHCP、
+             *       **停止 mDNS 公告**，并略过 ACK 与重启。
+             *
+             *     建议值取自 `GET /devices/suggest-static-ip`。与其他设备冲突回 `409 IP_CONFLICT`；
+             *     省略时不做 IP 唯一性检查。
              */
             static_ip?: string | null;
         };
@@ -2509,29 +2646,36 @@ export interface components {
             /** @description 96-bit 芯片 UID；应与 mDNS TXT `uid` 及设备证书 URI SAN 一致 */
             device_uid?: string | null;
             /**
-             * @description 认领完成后设备侧 `claim=PENDING` → `CLAIMED`
+             * @description 认领完成后设备侧 `claim=PENDING` → `CLAIMED`（设备状态只有这两个值）
              * @enum {string}
              */
             claim_status: "CLAIMED";
+            /**
+             * @description 认领来源。本端点固定为 `MDNS_PIN`；`QR_BATCH` 只出现在设备经
+             *     `POST /provision/claim` 持批次令牌自助建档的情形。
+             * @enum {string}
+             */
+            claim_source?: "MDNS_PIN" | "QR_BATCH";
             /** @description 建档的门点 ID；`device_role` 非门禁类时为 null */
             door_id?: number | null;
             /**
-             * @description 未传 `static_ip` 为 `NOT_REQUESTED`；传了则至少为 `QUEUED`（已入下发队列，尚未被设备取走），
-             *     设备长轮询取走后为 `DELIVERED`，收到 `POST /provision/claim/ack` 后为 `ACKED`。
-             *     本接口不等待设备重启；最终生效结果由设备 `/status` 心跳携带的固定 IP 体现。
+             * @description 本接口返回时恒为 `QUEUED`（`APPROVED` 已入队，尚未被设备取走）；设备长轮询取走后为
+             *     `DELIVERED`；`STATIC` 分支收到 `POST /provision/claim/ack` 后为 `ACKED`（`result=ok`）
+             *     或 `FAILED`（`result=failed`，认领仍有效、设备保持 `CLAIMED`）；逾期未 ACK 为 `EXPIRED`。
+             *     DHCP 分支以 `DELIVERED` 为终态、不要求 ACK。本接口不等待设备重启。
              * @enum {string}
              */
-            provision_status: "NOT_REQUESTED" | "QUEUED" | "DELIVERED" | "ACKED";
+            provision_status: "QUEUED" | "DELIVERED" | "ACKED" | "FAILED" | "EXPIRED";
             /**
-             * @description 本次认领的下发识别码；`NOT_REQUESTED` 时为 null。用于 ACK 去重与重复下发
+             * @description 本次认领的下发识别码，恒不为 null；用于 ACK 去重与重复下发
              * @example clm-20261120-0001
              */
-            claim_id?: string | null;
+            claim_id?: string;
             /**
              * Format: date-time
-             * @description 值为 `APPROVED` 的有效期限；逾期未 ACK 转 `EXPIRED`，需管理员重新认领
+             * @description 该份 `APPROVED` 的有效期限；逾期未 ACK 转 `EXPIRED`，需管理员重新下发
              */
-            expires_at?: string | null;
+            expires_at?: string;
         };
         /**
          * @description `fw` 与 `ts` 建议每轮携带：`ts` 用于服务端校正设备时钟，偏差过大回 `400`。
@@ -2540,6 +2684,8 @@ export interface components {
          *     - `MDNS_PIN`（默认）：`pin` 必填，服务器比对设备最近 60 秒内上报的 6 位动态 PIN；
          *     - `QR_BATCH`：`batch_token` 必填，服务器比对 `batch_claim_tokens.token_hash`，
          *       校验未过期、未作废、配额未用尽，并在**写 devices 行的同一事务**内原子扣减 `used_devices`。
+         *       校验通过后本次轮询即完成建档（设备无需先出现在 mDNS 候选清单），直接回 `approved`
+         *       （`claim_source=QR_BATCH`，`ip` 省略即 DHCP）；`doors` 门点拓扑由管理员事后补齐。
          */
         ProvisionClaimRequest: {
             /**
@@ -2558,7 +2704,11 @@ export interface components {
              * @enum {string}
              */
             claim_method: "MDNS_PIN" | "QR_BATCH";
-            /** @description `claim_method=MDNS_PIN` 时必填；设备屏幕当前显示的 6 位 PIN，每轮上报，服务器只保留最新一份 */
+            /**
+             * @description `claim_method=MDNS_PIN` 时必填；设备屏幕当前显示的 6 位 PIN，**默认 60 秒有效**，
+             *     到期设备自行换新并立即上报。每轮长轮询都上报，服务器只保留最新一份；
+             *     切换到 `QR_BATCH` 后原 PIN 立即失效。
+             */
             pin?: string;
             /**
              * @description `claim_method=QR_BATCH` 时必填；来自 QR `MSI1|C|...` 的 `<batch_token_8hex>`。
@@ -2577,7 +2727,10 @@ export interface components {
         };
         /**
          * @description `state` 判别式联合。设备按 `state` 分支处理：
-         *     `pending` 立即发起下一轮；`approved` 写 Flash 后回 ACK；`denied` 回显原因并重新进入待认领。
+         *     - `pending`：立即发起下一轮，无退避；
+         *     - `approved`：保存 `CLAIMED` 并停止 mDNS 公告；`ip` 省略 ⇒ DHCP，略过 ACK 与重启；
+         *       含 `ip` ⇒ 写 Flash 后回 `POST /provision/claim/ack`，成功后重启切固定 IP；
+         *     - `denied`：回显原因，重新进入待认领（保持 `PENDING` 公告）。
          */
         ProvisionClaimResult: components["schemas"]["ProvisionPending"] | components["schemas"]["ProvisionApproved"] | components["schemas"]["ProvisionDenied"];
         ProvisionPending: {
@@ -2604,10 +2757,15 @@ export interface components {
             claim_id: string;
             /**
              * Format: date-time
-             * @description 须在此前回 ACK；逾期转 `EXPIRED`
+             * @description 须在此前回 ACK（仅 STATIC 分支）；逾期转 `EXPIRED`
              */
             expires_at: string;
-            ip: components["schemas"]["ProvisionIpConfig"];
+            /**
+             * @description **省略表示 DHCP 分支**：设备保存 `CLAIMED`、继续使用 DHCP 取得的地址、
+             *     停止 mDNS 公告，并略过 ACK 与重启。
+             *     出现时表示服务器下发了固定网络参数（`mode=STATIC`）。
+             */
+            ip?: components["schemas"]["ProvisionIpConfig"];
             server: components["schemas"]["ProvisionServerConfig"];
             door_id?: number | null;
             /** @description 设备改以固定 IP 连 8883 时使用的身份 */
@@ -2625,19 +2783,19 @@ export interface components {
             /** @description 允许重新发起认领的建议间隔 */
             retry_after_ms?: number | null;
         };
-        /** @description 固化 IP 设定；`mode=DHCP` 时应忽略其余字段 */
+        /**
+         * @description 固定 IP 设定；整个对象省略即表示 DHCP 分支（见 `ProvisionApproved.ip`）。
+         *     `mode=DHCP` 时可省其余字段，带上则视为服务器观测到的当前地址，仅作回显。
+         */
         ProvisionIpConfig: {
-            /**
-             * @default STATIC
-             * @enum {string}
-             */
+            /** @enum {string} */
             mode: "STATIC" | "DHCP";
             /** @example 192.168.1.51 */
-            address: string;
+            address?: string | null;
             /** @example 24 */
-            prefix_len: number;
+            prefix_len?: number | null;
             /** @example 192.168.1.1 */
-            gateway: string;
+            gateway?: string | null;
             /**
              * @example [
              *       "192.168.1.1",
@@ -2664,7 +2822,8 @@ export interface components {
             claim_id: string;
             nonce?: string;
             /**
-             * @description 值为 ok 时设备重启并切固定 IP；为 failed 时保留 DHCP，待重新认领
+             * @description `ok`：网络参数已完整写入 Flash，设备随后重启并切固定 IP。
+             *     `failed`：写入或校验失败，**保留 DHCP**；认领仍然有效、设备维持 `CLAIMED`，不需重新认领。
              * @enum {string}
              */
             result: "ok" | "failed";
@@ -2677,7 +2836,8 @@ export interface components {
             /** @example clm-20261120-0001 */
             claim_id: string;
             /**
-             * @description 值为 ok 对应 `ACKED`；为 failed 对应 `FAILED`（设备保留 DHCP，需重新认领）；逾时为 `EXPIRED`
+             * @description `ok` → `ACKED`；`failed` → `FAILED`（设备保留 DHCP 且维持 `CLAIMED`，认领不失效，
+             *     如需固定 IP 由管理员重新下发）；超过 `expires_at` 未 ACK → `EXPIRED`。
              * @enum {string}
              */
             provision_status: "ACKED" | "FAILED" | "EXPIRED";
@@ -4005,6 +4165,55 @@ export interface operations {
             403: components["responses"]["Err403"];
         };
     };
+    suggestStaticIp: {
+        parameters: {
+            query?: {
+                site_id?: string;
+                prefix_len?: number;
+                count?: number;
+                /** @description 需跳过的地址，逗号分隔（用于排除其他管理员刚占用的地址） */
+                exclude?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"] & {
+                        data?: {
+                            /** @example 192.168.6.0/24 */
+                            subnet?: string;
+                            /** @example 24 */
+                            prefix_len?: number;
+                            /** @example 192.168.6.1 */
+                            gateway?: string;
+                            /**
+                             * @example [
+                             *       "192.168.6.1"
+                             *     ]
+                             */
+                            dns?: string[];
+                            suggestions?: {
+                                /** @example 192.168.6.51 */
+                                address: string;
+                                /** @description 建议理由，例如「ARP 未探测到回应」 */
+                                note?: string | null;
+                            }[];
+                        };
+                    };
+                };
+            };
+            400: components["responses"]["Err400"];
+            403: components["responses"]["Err403"];
+        };
+    };
     listDeviceCandidates: {
         parameters: {
             query?: {
@@ -4153,7 +4362,11 @@ export interface operations {
                 };
             };
             403: components["responses"]["Err403"];
-            /** @description device_mac 不在最近一次探索候选内 (9005) */
+            /**
+             * @description device_mac 不在最近一次探索候选内 (9005)。
+             *     注意：**批次 QR 路线不经本端点**——设备凭 `batch_token` 经 `POST /provision/claim`
+             *     自助建档，因此不会出现在候选清单里也能完成认领。
+             */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -4163,13 +4376,80 @@ export interface operations {
                 };
             };
             /**
-             * @description 设备已认领或门点名/MAC 已被占用 (9006)、
+             * @description 设备已认领或门点名/MAC 已被占用 (9006 ALREADY_CLAIMED)、
+             *     同一 MAC 曾绑定不同 UID（身分冲突，禁止认领）(ERR_DEVICE_UID_CONFLICT)、
              *     TXT uid 与设备证书不一致 (ERR_DEVICE_UID_MISMATCH)、
              *     设备离线无法下发固化 (ERR_DEVICE_OFFLINE)、
              *     PIN 已过期或与设备最近 60 秒内上报值不符 (PIN_STALE)、
-             *     设备不处于 `PENDING_CLAIM` (NOT_PENDING)、
-             *     `static_ip` 与其他设备冲突 (IP_CONFLICT)
+             *     设备不处于 `PENDING`（`approved` 只是长轮询结果，不是设备状态）(NOT_PENDING)、
+             *     `static_ip` 与其他设备冲突 (IP_CONFLICT；省略 `static_ip` 时不做唯一性检查)
              */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    unclaimDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @example 0080E1020304 */
+                device_mac: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description 操作原因，写入审计日志 */
+                    reason?: string;
+                    /**
+                     * @description `true` 一并删除设备档案与固化记录
+                     * @default false
+                     */
+                    purge?: boolean;
+                    /**
+                     * @description `true` 吊销设备证书，使现有 mTLS 会话立即失效
+                     * @default true
+                     */
+                    revoke_cert?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description 成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"] & {
+                        data?: {
+                            /** @example 0080E1020304 */
+                            device_mac?: string;
+                            /**
+                             * @description 解除后设备侧应回到的状态
+                             * @enum {string}
+                             */
+                            claim_status?: "PENDING";
+                            purged?: boolean;
+                            cert_revoked?: boolean;
+                            /** Format: date-time */
+                            released_at?: string;
+                        };
+                    };
+                };
+            };
+            400: components["responses"]["Err400"];
+            403: components["responses"]["Err403"];
+            404: components["responses"]["Err404"];
+            /** @description 设备存在未 ACK 的挂起 `APPROVED`（先等设备 ACK 或作废下发后再解除）(ERR_PROVISION_PENDING) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4418,6 +4698,8 @@ export interface operations {
                      * @example A棟1F
                      */
                     zone_label?: string;
+                    /** @description 可选区域；经 `QR_BATCH` 建档的设备归入该区域（`devices.zone_id`） */
+                    zone_id?: number | null;
                 };
             };
         };
@@ -4432,8 +4714,9 @@ export interface operations {
                         data?: {
                             token_id?: number;
                             /**
-                             * @description 供前端直接绘制二维码的完整字符串（长度 < 106 B）
-                             * @example MSI1|C|10.10.1.50:8443|a1b2c3d4|9f8e7d6c|1764054000
+                             * @description 供前端直接绘制二维码的完整字符串。按 `<spki_fp_hex>` 为 64 位十六进制计算，
+                             *     长度 ≤ 107 B，需 QR **V6-L**（134 B）以上；字段一经发布不可变更。
+                             * @example MSI1|C|10.10.1.50:8443|3f7c1e0b9a4d2c6e8f1b0a5d7c3e9f2a6b8d4c0e1f3a5b7d9c2e4f6a8b0d1c3e|9f8e7d6c|1764054000
                              */
                             qr_payload?: string;
                             /** Format: date-time */
@@ -4441,6 +4724,7 @@ export interface operations {
                             /** @example 50 */
                             max_devices?: number;
                             zone_label?: string | null;
+                            zone_id?: number | null;
                         };
                     };
                 };
@@ -4519,7 +4803,10 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 正常回应三种状态之一 pending / approved / denied */
+            /**
+             * @description 正常回应三种状态之一 pending / approved / denied。
+             *     `approved` 的 `ip` 省略表示 DHCP 分支（设备保存 `CLAIMED` 后继续 DHCP）。
+             */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -4528,7 +4815,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProvisionClaimResult"];
                 };
             };
-            /** @description 挂住超时且无内容可回（等价于 pending；设备应立即可发起下一轮） */
+            /** @description 挂住超时且无内容可回（等价于 `200` + `state=pending`；两种都允许，固件应同时处理） */
             204: {
                 headers: {
                     [name: string]: unknown;
@@ -4553,7 +4840,12 @@ export interface operations {
                     "application/json": components["schemas"]["ApiResponse"];
                 };
             };
-            /** @description 设备已 `CLAIMED`（应改连 8883）或 `static_ip` 冲突 (ALREADY_CLAIMED / IP_CONFLICT) */
+            /**
+             * @description 设备已 `CLAIMED` 且无待交付设定（应改连 8883）(ALREADY_CLAIMED)——
+             *     **不得覆盖尚未取走的 `approved`**、`static_ip` 冲突 (IP_CONFLICT)、
+             *     同一 MAC 曾绑定不同 UID (ERR_DEVICE_UID_CONFLICT)、
+             *     批次令牌过期／已作废／配额用尽 (ERR_BATCH_TOKEN_INVALID)
+             */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4788,6 +5080,59 @@ export interface operations {
         };
         responses: {
             200: components["responses"]["OkEmpty"];
+        };
+    };
+    downloadRoster: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @example 1045.bin */
+                file: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 名册二进制包（大端，未加密；机密性由 mTLS 提供） */
+            200: {
+                headers: {
+                    /** @description 包内名册版本，等于请求路径中的 version */
+                    "X-Roster-Version"?: number;
+                    /** @description 记录笔数（N） */
+                    "X-Roster-Records"?: number;
+                    /** @description 包内容 SHA-256（hex），与 `/sync` 通知中的 sha256 一致 */
+                    "X-Roster-Sha256"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            400: components["responses"]["Err400"];
+            /** @description 名册版本已过期（9006 `ERR_ROSTER_VERSION_MISMATCH`）；`data.current_version` 给出当前版本，设备等下一次 `/sync` 通知后再领 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"] & {
+                        data?: {
+                            /** @example 1045 */
+                            current_version?: number;
+                        };
+                    };
+                };
+            };
+            /** @description 名册打包失败（特征解密失败或长度不符） */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
         };
     };
     getDeviceSyncDelta: {

@@ -1,3 +1,5 @@
+import { useTranslation } from "react-i18next";
+import { getErrorText, LocalizedError } from "../api/client";
 import {
   useEffect,
   useRef,
@@ -6,8 +8,9 @@ import {
   type ReactNode,
 } from "react";
 import Pagination from "../layouts/Pagination";
-import { ApiError } from "../api/client";
-import { isUserPreviewEnabled } from "../api/userApi";
+// 【暂停登录】原会话失效及 Preview 判断。
+// import { ApiError } from "../api/client";
+// import { isUserPreviewEnabled } from "../api/userApi";
 import {
   getDailyAttendance,
   exportAttendance,
@@ -15,23 +18,24 @@ import {
   type AttendanceQuery,
 } from "../api/attendanceApi";
 
-type Props = {
-  token?: string;
-  preview?: boolean;
-  permissions?: string[];
-  onUnauthorized?: () => void;
-};
+// 【暂停登录】保留原页面认证参数。
+// type Props = {
+//   token?: string;
+//   preview?: boolean;
+//   permissions?: string[];
+//   onUnauthorized?: () => void;
+// };
 const statuses = {
-  NORMAL: "正常",
-  LATE: "迟到",
-  EARLY_LEAVE: "早退",
-  ABSENT: "缺勤",
-  HOLIDAY: "休假",
+  NORMAL: "attendance.status.NORMAL",
+  LATE: "attendance.status.LATE",
+  EARLY_LEAVE: "attendance.status.EARLY_LEAVE",
+  ABSENT: "attendance.status.ABSENT",
+  HOLIDAY: "attendance.status.HOLIDAY",
 };
 const show = (v: unknown) => (v == null || v === "" ? "—" : String(v));
-const time = (v?: string | null) =>
+const time = (v: string | null | undefined, locale: string) =>
   v && Number.isFinite(Date.parse(v))
-    ? new Date(v).toLocaleString("zh-CN")
+    ? new Date(v).toLocaleString(locale)
     : "—";
 const today = () => {
   const d = new Date();
@@ -39,7 +43,8 @@ const today = () => {
     .toISOString()
     .slice(0, 10);
 };
-const message = (e: unknown) => (e instanceof Error ? e.message : "操作失败。");
+const message = (e: unknown): string | Error =>
+  e instanceof Error ? e : "attendance.error.failed";
 
 // 沿用 UsersPage 的原生 dialog 与公共抽屉样式。
 function Overlay({
@@ -55,6 +60,7 @@ function Overlay({
   dialog?: boolean;
   busy?: boolean;
 }) {
+  const { t } = useTranslation();
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const el = ref.current;
@@ -80,6 +86,7 @@ function Overlay({
             <button
               type="button"
               className="acs-btn-outline !bg-transparent"
+              aria-label={t("devices.close")}
               disabled={busy}
               onClick={close}
             >
@@ -93,18 +100,31 @@ function Overlay({
   );
 }
 
-export default function AttendancePage({
-  token,
-  preview = false,
-  permissions = [],
-  onUnauthorized,
-}: Props) {
-  const previewAdmin = !token && preview && isUserPreviewEnabled();
-  const canRead =
-    previewAdmin ||
-    (Boolean(token) &&
-      (permissions.includes("ALL_PERMISSIONS") ||
-        permissions.includes("ATTENDANCE_READ")));
+// 【暂停登录】原组件入口及权限判断。
+// export default function AttendancePage({
+//   token,
+//   preview = false,
+//   permissions = [],
+//   onUnauthorized,
+// }: Props) {
+//   const previewAdmin = !token && preview && isUserPreviewEnabled();
+//   const canRead =
+//     previewAdmin ||
+//     (Boolean(token) &&
+//       (permissions.includes("ALL_PERMISSIONS") ||
+//         permissions.includes("ATTENDANCE_READ")));
+// 【Demo】直接初始化考勤页面，接口授权仍由 Go 负责。
+export default function AttendancePage() {
+  const { t, i18n } = useTranslation();
+  const locale = i18n.resolvedLanguage || i18n.language;
+  const renderMessage = (value: string | Error) =>
+    typeof value === "string"
+      ? value
+        ? t(value)
+        : ""
+      : getErrorText(t, value);
+  const statusLabel = (value?: keyof typeof statuses | null) =>
+    value && statuses[value] ? t(statuses[value]) : "—";
   const [filters, setFilters] = useState<AttendanceQuery>(() => ({
     work_date: today(),
   }));
@@ -114,39 +134,48 @@ export default function AttendancePage({
   const [result, setResult] = useState<{
     key: string;
     rows: Attendance[];
-    error: string;
+    error: string | Error;
   } | null>(null);
   const [detail, setDetail] = useState<Attendance | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const [exportError, setExportError] = useState("");
+  const [exportError, setExportError] = useState<string | Error>("");
   const exportRequest = useRef<AbortController | null>(null);
-  const listKey = JSON.stringify([token, filters, revision]);
-  const current = canRead && result?.key === listKey ? result : null;
+  // const listKey = JSON.stringify([token, filters, revision]);
+  const listKey = JSON.stringify([filters, revision]);
+  // const current = canRead && result?.key === listKey ? result : null;
+  const current = result?.key === listKey ? result : null;
   const rows = current?.rows ?? [];
-  const loading = canRead && current === null;
+  // const loading = canRead && current === null;
+  const loading = current === null;
   const error = current?.error ?? "";
   const visible = rows.slice((page - 1) * pageSize, page * pageSize);
 
-  useEffect(() => () => exportRequest.current?.abort(), [token, canRead]);
+  // useEffect(() => () => exportRequest.current?.abort(), [token, canRead]);
+  useEffect(() => () => exportRequest.current?.abort(), []);
   useEffect(() => {
-    if (!canRead) return;
+    // if (!canRead) return;
     const c = new AbortController();
-    getDailyAttendance(token, filters, c.signal)
+    // getDailyAttendance(token, filters, c.signal)
+    getDailyAttendance(undefined, filters, c.signal)
       .then((r) => {
         if (c.signal.aborted) return;
-        if (!Array.isArray(r)) throw new Error("考勤列表响应格式异常。");
+        if (!Array.isArray(r))
+          throw new LocalizedError(
+            "attendance.error.invalidList",
+          );
         setResult({ key: listKey, rows: r, error: "" });
         setPage(1);
       })
       .catch((e) => {
         if (c.signal.aborted) return;
         setResult({ key: listKey, rows: [], error: message(e) });
-        if (token && e instanceof ApiError && e.status === 401)
-          onUnauthorized?.();
+        // if (token && e instanceof ApiError && e.status === 401)
+        //   onUnauthorized?.();
       });
     return () => c.abort();
-  }, [token, canRead, filters, listKey, onUnauthorized]);
+    // }, [token, canRead, filters, listKey, onUnauthorized]);
+  }, [filters, listKey]);
 
   function query(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -162,12 +191,13 @@ export default function AttendancePage({
 
   async function download(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!canRead || exportRequest.current) return;
+    // if (!canRead || exportRequest.current) return;
+    if (exportRequest.current) return;
     const form = new FormData(e.currentTarget);
     const start_date = String(form.get("start_date"));
     const end_date = String(form.get("end_date"));
     if (start_date > end_date) {
-      setExportError("结束日期不能早于开始日期。");
+      setExportError("attendance.error.invalidRange");
       return;
     }
     const c = new AbortController();
@@ -176,7 +206,8 @@ export default function AttendancePage({
     setExportError("");
     try {
       const blob = await exportAttendance(
-        token,
+        // token,
+        undefined,
         { start_date, end_date, dept_id: filters.dept_id },
         c.signal,
       );
@@ -193,8 +224,8 @@ export default function AttendancePage({
     } catch (e) {
       if (!c.signal.aborted) {
         setExportError(message(e));
-        if (token && e instanceof ApiError && e.status === 401)
-          onUnauthorized?.();
+        // if (token && e instanceof ApiError && e.status === 401)
+        //   onUnauthorized?.();
       }
     } finally {
       exportRequest.current = null;
@@ -203,15 +234,16 @@ export default function AttendancePage({
   }
 
   return (
-    <section aria-label="考勤报表" className="acs-panel acs-page">
+    <section aria-label={t("attendance.title")} className="acs-panel acs-page">
       <div className="acs-panel-header">
-        <h2 className="acs-title">考勤报表</h2>
+        <h2 className="acs-title">{t("attendance.title")}</h2>
         <button
           type="button"
           className="acs-refresh-btn ml-auto"
-          title="刷新列表"
-          aria-label="刷新列表"
-          disabled={!canRead || loading}
+          title={t("devices.refresh")}
+          aria-label={t("devices.refresh")}
+          // disabled={!canRead || loading}
+          disabled={loading}
           onClick={() => setRevision((v) => v + 1)}
         >
           <svg
@@ -241,7 +273,7 @@ export default function AttendancePage({
           className="acs-control"
           type="date"
           name="work_date"
-          aria-label="工作日期"
+          aria-label={t("attendance.workDate")}
           defaultValue={today()}
           required
         />
@@ -251,41 +283,43 @@ export default function AttendancePage({
           type="number"
           min={1}
           step={1}
-          aria-label="部门 ID"
-          placeholder="部门 ID"
+          aria-label={t("users.deptId")}
+          placeholder={t("users.deptId")}
         />
         <div className="acs-filter-actions sm:col-span-2 xl:col-span-3 xl:justify-self-end whitespace-nowrap">
-          <button className="acs-btn-primary" disabled={!canRead}>
-            查询
-          </button>
+          {/* <button className="acs-btn-primary" disabled={!canRead}> */}
+          <button className="acs-btn-primary">{t("devices.query")}</button>
           <button type="reset" className="acs-btn-outline">
-            重置
+            {t("devices.reset")}
           </button>
           <button
             type="button"
             className="acs-btn-outline"
-            disabled={!canRead}
+            // disabled={!canRead}
             onClick={() => {
               setExportError("");
               setExportOpen(true);
             }}
           >
-            导出报表
+            {t("attendance.exportReport")}
           </button>
         </div>
       </form>
       {error && (
         <p role="alert" className="acs-alert-danger">
-          {error}
+          {renderMessage(error)}
         </p>
       )}
+      {/* 【暂停登录】原未登录提示。
       {!canRead ? (
         <p className="py-5 text-secondary">
           请正式登录并取得考勤读取权限后操作。
         </p>
       ) : loading ? (
+      */}
+      {loading ? (
         <p role="status" className="py-5 text-secondary">
-          正在读取考勤记录…
+          {t("attendance.loading")}
         </p>
       ) : (
         <>
@@ -294,16 +328,16 @@ export default function AttendancePage({
               <thead>
                 <tr>
                   {[
-                    "人员 ID",
-                    "工作日期",
-                    "首次进入",
-                    "最后离开",
-                    "出勤时长（分钟）",
-                    "考勤状态",
-                    "操作",
+                    "users.userId",
+                    "attendance.workDate",
+                    "attendance.firstIn",
+                    "attendance.lastOut",
+                    "attendance.duration",
+                    "attendance.statusLabel",
+                    "devices.actions",
                   ].map((h) => (
                     <th key={h} scope="col">
-                      {h}
+                      {t(h)}
                     </th>
                   ))}
                 </tr>
@@ -314,19 +348,17 @@ export default function AttendancePage({
                     <td>{show(r.user_id)}</td>
                     <td className="whitespace-nowrap">{show(r.work_date)}</td>
                     <td className="whitespace-nowrap">
-                      {time(r.first_in_time)}
+                      {time(r.first_in_time, locale)}
                     </td>
                     <td className="whitespace-nowrap">
-                      {time(r.last_out_time)}
+                      {time(r.last_out_time, locale)}
                     </td>
                     <td>{show(r.total_duration_min)}</td>
                     <td>
                       <span
                         className={`acs-status ${r.attendance_status === "NORMAL" ? "text-success" : r.attendance_status === "ABSENT" ? "text-danger" : r.attendance_status === "LATE" || r.attendance_status === "EARLY_LEAVE" ? "text-warning" : "text-secondary"}`}
                       >
-                        {show(
-                          r.attendance_status && statuses[r.attendance_status],
-                        )}
+                        {statusLabel(r.attendance_status)}
                       </span>
                     </td>
                     <td className="whitespace-nowrap">
@@ -335,7 +367,7 @@ export default function AttendancePage({
                         className="acs-btn-outline !bg-transparent"
                         onClick={() => setDetail(r)}
                       >
-                        详情
+                        {t("devices.detail")}
                       </button>
                     </td>
                   </tr>
@@ -345,7 +377,7 @@ export default function AttendancePage({
           </div>
           {!rows.length && !error && (
             <p className="py-5 text-center text-sm text-secondary">
-              暂无考勤记录
+              {t("attendance.empty")}
             </p>
           )}
           <Pagination
@@ -360,43 +392,44 @@ export default function AttendancePage({
           />
         </>
       )}
-      {canRead && detail && (
-        <Overlay title="考勤详情" close={() => setDetail(null)}>
+      {/* {canRead && detail && ( */}
+      {detail && (
+        <Overlay title={t("attendance.detail")} close={() => setDetail(null)}>
           <dl className="acs-detail-grid">
             {(
               [
-                ["人员 ID", detail.user_id],
-                ["工作日期", detail.work_date],
-                ["首次进入时间", time(detail.first_in_time)],
-                ["最后离开时间", time(detail.last_out_time)],
-                ["出勤时长（分钟）", detail.total_duration_min],
+                ["users.userId", detail.user_id],
+                ["attendance.workDate", detail.work_date],
+                ["attendance.firstInTime", time(detail.first_in_time, locale)],
+                ["attendance.lastOutTime", time(detail.last_out_time, locale)],
+                ["attendance.duration", detail.total_duration_min],
                 [
-                  "考勤状态",
-                  detail.attendance_status &&
-                    statuses[detail.attendance_status],
+                  "attendance.statusLabel",
+                  statusLabel(detail.attendance_status),
                 ],
-                ["迟到（分钟）", detail.late_minutes],
-                ["早退（分钟）", detail.early_leave_minutes],
+                ["attendance.lateMinutes", detail.late_minutes],
+                ["attendance.earlyMinutes", detail.early_leave_minutes],
               ] as [string, unknown][]
             ).map(([k, v]) => (
               <div key={k}>
-                <dt>{k}</dt>
+                <dt>{t(k)}</dt>
                 <dd>{show(v)}</dd>
               </div>
             ))}
           </dl>
         </Overlay>
       )}
-      {canRead && exportOpen && (
+      {/* {canRead && exportOpen && ( */}
+      {exportOpen && (
         <Overlay
-          title="导出报表"
+          title={t("attendance.exportReport")}
           dialog
           busy={exporting}
           close={() => setExportOpen(false)}
         >
           <form className="acs-form" onSubmit={(e) => void download(e)}>
             <label className="acs-label">
-              开始日期
+              {t("attendance.startDate")}
               <input
                 className="acs-control"
                 type="date"
@@ -407,7 +440,7 @@ export default function AttendancePage({
               />
             </label>
             <label className="acs-label">
-              结束日期
+              {t("attendance.endDate")}
               <input
                 className="acs-control"
                 type="date"
@@ -418,11 +451,12 @@ export default function AttendancePage({
               />
             </label>
             <p className="text-sm text-secondary">
-              部门：{filters.dept_id ?? "全部部门"}
+              {t("users.dept")}：
+              {filters.dept_id ?? t("attendance.allDepartments")}
             </p>
             {exportError && (
               <p role="alert" className="acs-alert-danger">
-                {exportError}
+                {renderMessage(exportError)}
               </p>
             )}
             <div className="flex justify-end gap-2">
@@ -432,10 +466,10 @@ export default function AttendancePage({
                 disabled={exporting}
                 onClick={() => setExportOpen(false)}
               >
-                取消
+                {t("devices.cancel")}
               </button>
               <button className="acs-btn-primary" disabled={exporting}>
-                {exporting ? "正在导出…" : "导出"}
+                {exporting ? t("attendance.exporting") : t("attendance.export")}
               </button>
             </div>
           </form>

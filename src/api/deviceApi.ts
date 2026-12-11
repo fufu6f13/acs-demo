@@ -1,4 +1,4 @@
-import { apiClient, callApi } from "./client";
+import { apiClient, callApi, LocalizedError } from "./client";
 import type { components, operations } from "./generated/schema";
 export type Candidate = components["schemas"]["DeviceCandidate"];
 export type Device = components["schemas"]["DeviceSummary"];
@@ -27,7 +27,7 @@ type DoorCreateData = NonNullable<
   operations["createDoor"]["responses"][200]["content"]["application/json"]["data"]
 >;
 export function createDoor(token: string | undefined, body: CreateDoorRequest) {
-  if (!token) throw new Error("请正式登录后新增门点。");
+  // if (!token) throw new Error("请正式登录后新增门点。");
   return callApi<DoorCreateData>(() =>
     apiClient.POST("/doors", { ...options(token), body }),
   );
@@ -37,7 +37,7 @@ export function updateDoor(
   doorId: number,
   body: UpdateDoorRequest,
 ) {
-  if (!token) throw new Error("请正式登录后编辑门点。");
+  // if (!token) throw new Error("请正式登录后编辑门点。");
   return callApi<unknown>(() =>
     apiClient.PUT("/doors/{door_id}", {
       ...options(token),
@@ -48,7 +48,12 @@ export function updateDoor(
 }
 export type Door = components["schemas"]["Door"];
 type Data<
-  K extends "listDevices" | "createBatchClaimQR" | "createDeviceMaintenanceQR",
+  K extends
+    | "listDevices"
+    | "createBatchClaimQR"
+    | "createDeviceMaintenanceQR"
+    | "suggestStaticIp"
+    | "unclaimDevice",
 > = NonNullable<
   operations[K]["responses"][200]["content"]["application/json"]["data"]
 >;
@@ -94,7 +99,7 @@ export async function listAvailableDoorDevices(
       signal,
     );
     if (!Array.isArray(result?.items))
-      throw new Error("设备列表响应格式异常。");
+      throw new LocalizedError("devices.error.invalidDeviceList");
     const pageItems = result.items;
     const before = items.length;
     for (const device of pageItems) {
@@ -105,7 +110,7 @@ export async function listAvailableDoorDevices(
     total = result.total ?? items.length;
     if (!pageItems.length || items.length === before) {
       if (items.length < total)
-        throw new Error("设备分页响应异常，请刷新后重试。");
+        throw new LocalizedError("devices.error.paginationResponse");
       break;
     }
     page += 1;
@@ -124,23 +129,49 @@ export function listCandidates(
     apiClient.GET("/devices/candidates", options(token, signal)),
   );
 }
-export function canPreviewClaim() {
-  return (
-    import.meta.env.DEV &&
-    import.meta.env.VITE_PREVIEW_DEVICES === "true" &&
-    import.meta.env.VITE_PREVIEW_DEVICE_WRITE === "true" &&
-    ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)
+export function suggestStaticIp(
+  token: string | undefined,
+  signal?: AbortSignal,
+) {
+  return callApi<Data<"suggestStaticIp">>(() =>
+    apiClient.GET("/devices/suggest-static-ip", {
+      ...options(token, signal),
+      params: { query: { count: 1 } },
+    }),
+  );
+}
+// export function canPreviewClaim() {
+// return (
+// import.meta.env.DEV &&
+// import.meta.env.VITE_PREVIEW_DEVICES === "true" &&
+// import.meta.env.VITE_PREVIEW_DEVICE_WRITE === "true" &&
+// ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)
+// );
+// }
+export function unclaimDevice(
+  token: string | undefined,
+  mac: string,
+  body: NonNullable<
+    operations["unclaimDevice"]["requestBody"]
+  >["content"]["application/json"],
+) {
+  return callApi<Data<"unclaimDevice">>(() =>
+    apiClient.POST("/devices/{device_mac}/unclaim", {
+      ...options(token),
+      params: { path: { device_mac: mac } },
+      body,
+    }),
   );
 }
 export function claimDevice(
   token: string | undefined,
   mac: string,
   body: components["schemas"]["ClaimDeviceRequest"],
-  previewWrite = false,
+  // previewWrite = false,
 ) {
-  if (!token && !(previewWrite && canPreviewClaim())) {
-    throw new Error("请正式登录后认领设备。");
-  }
+  // if (!token && !(previewWrite && canPreviewClaim())) {
+  // throw new Error("请正式登录后认领设备。");
+  // }
   return callApi<components["schemas"]["ClaimDeviceResult"]>(() =>
     apiClient.POST("/devices/{device_mac}/claim", {
       ...options(token),
@@ -153,24 +184,32 @@ export function createBatchQR(
   token: string | undefined,
   stepUp: string | undefined,
   body: operations["createBatchClaimQR"]["requestBody"]["content"]["application/json"],
-  previewWrite = false,
+  // previewWrite = false,
 ) {
-  const isPreviewWrite = !token && !stepUp && previewWrite && canPreviewClaim();
-  if (!isPreviewWrite && (!token || !stepUp)) {
-    throw new Error("请正式登录并完成二次认证后生成二维码。");
+  // const isPreviewWrite = !token && !stepUp && previewWrite && canPreviewClaim();
+  // if (!isPreviewWrite && (!token || !stepUp)) {
+  // throw new Error("请正式登录并完成二次认证后生成二维码。");
+  // }
+  // Demo 无会话时由 Go 决定是否接受批次认领；有正式 Token 时仍需二次认证。
+  if (token && !stepUp) {
+    throw new LocalizedError("devices.error.stepUpRequired");
   }
   return callApi<Data<"createBatchClaimQR">>(() =>
     apiClient.POST("/devices/batch-claim-qr", {
       ...options(token),
-      headers: isPreviewWrite
-        ? {}
-        : { Authorization: `Bearer ${token}`, "X-Step-Up-Token": stepUp! },
+      // headers: isPreviewWrite
+      // ? {}
+      // : { Authorization: `Bearer ${token}`, "X-Step-Up-Token": stepUp! },
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(stepUp ? { "X-Step-Up-Token": stepUp } : {}),
+      },
       body,
     }),
   );
 }
 export function createMaintenanceQR(
-  token: string,
+  token: string | undefined,
   mac: string,
   body: operations["createDeviceMaintenanceQR"]["requestBody"]["content"]["application/json"],
 ) {

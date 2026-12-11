@@ -15,7 +15,7 @@ type UserList = NonNullable<
 >;
 
 function options(token: string, signal?: AbortSignal, timeout = 15000) {
-  if (!token) throw new Error("请正式登录后操作人员资料。");
+  if (!token) throw new Error("请正式登录后操作人员资料");
   return {
     headers: { Authorization: `Bearer ${token}` },
     signal: signal
@@ -36,7 +36,7 @@ export async function listUsers(
       ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)
     )
   ) {
-    throw new Error("请正式登录后操作人员资料。");
+    throw new Error("请正式登录后操作人员资料");
   }
   const request = token
     ? options(token, signal)

@@ -51,11 +51,15 @@
     @apply h-11 w-full min-w-0 rounded-md border border-border bg-app px-3 py-2.5 text-base text-primary placeholder:text-secondary sm:text-sm;
   }
 
-  .acs-drawer .acs-control:not([type="file"]) {
-    @apply sm:h-9 sm:py-1;
+  /* 抽屉与居中弹窗统一输入框尺寸 */
+  .acs-drawer .acs-control:not([type="file"]),
+  .acs-dialog .acs-control:not([type="file"]) {
+    @apply sm:h-9 sm:py-1 font-normal;
   }
 
-  .acs-drawer .acs-label>.acs-control {
+  /* 统一标签与输入框间距 */
+  .acs-drawer .acs-label>.acs-control,
+  .acs-dialog .acs-label>.acs-control {
     @apply mt-1;
   }
 
@@ -64,12 +68,91 @@
     @apply rounded-none;
   } */
 
-  .acs-btn-primary {
+  /* .acs-btn-primary {
     @apply inline-flex h-9 items-center justify-center rounded-md bg-accent px-2.5 py-0 text-sm font-semibold text-on-accent transition-opacity hover:opacity-90;
   }
 
   .acs-btn-outline {
     @apply inline-flex h-9 items-center justify-center rounded-md border-border bg-muted px-2.5 py-0 text-sm font-semibold text-primary transition-opacity hover:opacity-80;
+  } */
+
+  /* 公共功能图标按钮 */
+  .acs-icon-btn {
+    @apply inline-flex h-11 w-11 shrink-0 items-center justify-center border-0 bg-transparent p-0 text-secondary transition-colors;
+  }
+
+  .acs-icon-btn:not(:disabled):hover {
+    @apply text-accent;
+  }
+
+  /* 导航栏底部操作区 */
+  .acs-nav-actions {
+    @apply flex items-center gap-2;
+  }
+
+  .acs-nav-actions[data-collapsed='true'] {
+    @apply flex-col;
+  }
+
+  /* 多国语系：复用公共图标按钮及语义颜色 */
+  .acs-language-trigger[aria-expanded='true'] {
+    @apply text-accent;
+  }
+
+  .acs-language-menu {
+    @apply fixed z-[60] w-[160px] max-w-[calc(100vw_-_16px)] overflow-y-auto rounded-none border border-border bg-surface shadow-card;
+  }
+
+  .acs-language-option {
+    @apply flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-sm text-secondary hover:bg-muted hover:text-primary;
+  }
+
+  .acs-language-option[aria-pressed='true'] {
+    @apply bg-muted text-accent hover:text-accent;
+  }
+
+  /* 关闭图标按钮 */
+  .acs-close-btn {
+    @apply h-7 w-7;
+  }
+
+  .acs-close-btn svg {
+    @apply h-4 w-4;
+  }
+
+  /* 统一业务按钮基础样式 */
+  .acs-btn-primary,
+  .acs-btn-outline {
+    @apply inline-flex h-9 items-center justify-center gap-2 whitespace-nowrap rounded border px-3 py-0 text-sm font-normal transition-colors;
+  }
+
+  /* 主要按钮：主题色描边 */
+  .acs-btn-primary {
+    @apply border-accent bg-transparent text-accent;
+  }
+
+  /* 主要按钮悬停 */
+  .acs-btn-primary:not(:disabled):hover {
+    @apply bg-muted;
+  }
+
+  /* 次要按钮：普通描边 */
+  .acs-btn-outline {
+    @apply border-border bg-transparent text-primary;
+  }
+
+  /* 次要按钮悬停 */
+  .acs-btn-outline:not(:disabled):hover {
+    @apply bg-muted;
+  }
+
+  /* 表格文字操作 */
+  .acs-data-table .acs-btn-outline {
+    @apply h-auto border-0 bg-transparent px-0 leading-5;
+  }
+
+  .acs-data-table .acs-btn-outline:not(:disabled):hover {
+    @apply border-transparent bg-transparent text-accent;
   }
 
   .acs-password-field {
@@ -102,6 +185,11 @@
 
   .acs-header {
     @apply flex items-center justify-between gap-3;
+  }
+
+  /* 登录页右上角：语言及主题切换 */
+  .acs-login-header-actions {
+    @apply flex shrink-0 items-center gap-2;
   }
 
   .acs-brand-logo {
@@ -164,6 +252,27 @@
     @apply text-center text-xs text-secondary;
   }
 
+  /* 公共面包屑：所有业务页面统一使用主题色与字体。 */
+  .acs-breadcrumb {
+    @apply flex min-w-0 items-center gap-2 text-sm font-normal text-secondary;
+  }
+
+  .acs-breadcrumb-item {
+    @apply flex min-w-0 items-center gap-2;
+  }
+
+  .acs-breadcrumb-item svg {
+    @apply h-3.5 w-3.5 shrink-0;
+  }
+
+  .acs-breadcrumb-item span {
+    @apply truncate;
+  }
+
+  .acs-breadcrumb-item [aria-current="page"] {
+    @apply text-primary;
+  }
+
   /* 公共页签 */
   .acs-tab {
     @apply -mb-px inline-flex min-h-11 items-center justify-center rounded-none border-0 border-b-2 border-transparent bg-transparent px-4 py-3 text-sm font-medium text-secondary hover:text-primary;
@@ -211,11 +320,11 @@
   }
 
   .acs-data-table th {
-    @apply whitespace-nowrap border-b border-border p-3 text-secondary;
+    @apply whitespace-nowrap border-b border-border px-3 py-2 text-secondary;
   }
 
   .acs-data-table td {
-    @apply border-b border-border p-3 align-middle;
+    @apply border-b border-border px-3 py-3 align-middle;
   }
 
   /* 公共分页：沿用 ACS 主题，窄屏允许换行。 */
@@ -312,5 +421,45 @@
 
   .acs-qr svg {
     @apply h-auto max-w-full;
+  }
+
+  /* 统一复选框样式 */
+  input[type="checkbox"] {
+    @apply relative m-0 h-4 w-4 shrink-0 appearance-none rounded-[3px] border border-secondary bg-transparent cursor-pointer;
+
+    transform: translateY(2px);
+  }
+
+  /* 鼠标悬停 */
+  input[type="checkbox"]:not(:disabled):hover {
+    @apply border-accent;
+  }
+
+  /* 选中状态 */
+  input[type="checkbox"]:checked {
+    @apply border-accent bg-transparent;
+  }
+
+  /* 主题色对勾 */
+  input[type="checkbox"]:checked::after {
+    content: '';
+    @apply absolute left-[5px] top-[2px] h-[9px] w-[5px] rotate-45 border-b-2 border-r-2 border-accent;
+  }
+
+  /* 禁用状态 */
+  input[type="checkbox"]:disabled {
+    @apply cursor-not-allowed border-border bg-muted opacity-50;
+  }
+
+  /* 禁用状态下的标签文字 */
+  label:has(> input[type="checkbox"]:disabled) {
+    @apply cursor-not-allowed text-secondary;
+  }
+
+  /* 单选框保持原有样式 */
+  input[type="radio"] {
+    @apply m-0 h-4 w-4 shrink-0 accent-accent;
+
+    transform: translateY(2px);
   }
 }

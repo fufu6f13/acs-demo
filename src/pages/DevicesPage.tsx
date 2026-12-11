@@ -1,17 +1,22 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
   type ReactNode,
 } from "react";
 import Pagination from "../layouts/Pagination";
+import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { QRCodeSVG } from "qrcode.react";
 import {
   listDevices,
   listCandidates,
+  suggestStaticIp,
   claimDevice,
-  canPreviewClaim,
+  unclaimDevice,
+  // canPreviewClaim,
   createBatchQR,
   createMaintenanceQR,
   type Candidate,
@@ -28,42 +33,56 @@ import {
   type CreateDoorRequest,
   type UpdateDoorRequest,
 } from "../api/deviceApi";
-import { stepUpAuth } from "../api/authApi";
-import { ApiError } from "../api/client";
-type Props = {
-  token?: string;
-  preview?: boolean;
-  permissions?: string[];
-  onUnauthorized?: () => void;
-};
+// import { stepUpAuth } from "../api/authApi";
+import { ApiError, LocalizedError, getErrorText } from "../api/client";
+// type Props = {
+// token?: string;
+// preview?: boolean;
+// permissions?: string[];
+// onUnauthorized?: () => void;
+// };
 type Role = ClaimRequest["device_role"];
 type Tab = "doors" | "registered" | "pending";
 const roles: Record<Role, string> = {
-  DOOR_READER: "门禁终端",
-  DINING_KIOSK: "餐饮终端",
-  TURNSTILE: "通道闸机",
-  SENSOR: "传感器",
-  GATEWAY: "网关",
+  DOOR_READER: "devices.role.DOOR_READER",
+  DINING_KIOSK: "devices.role.DINING_KIOSK",
+  TURNSTILE: "devices.role.TURNSTILE",
+  SENSOR: "devices.role.SENSOR",
+  GATEWAY: "devices.role.GATEWAY",
 };
 const statuses = {
-  ONLINE: "在线",
-  OFFLINE: "离线",
-  ALARM: "告警",
-  MAINTENANCE: "维护",
+  ONLINE: "devices.status.ONLINE",
+  OFFLINE: "devices.status.OFFLINE",
+  ALARM: "devices.status.ALARM",
+  MAINTENANCE: "devices.status.MAINTENANCE",
 } as const;
 const modes = { IP_MQTT: "IP / MQTT", RS485_OSDP: "RS-485 / OSDP" };
 const doorModes = {
-  NORMAL: "正常模式",
-  HOLD_OPEN: "常开模式",
-  FIRE_RELEASE: "火警释放",
-  LOCKDOWN: "封锁模式",
+  NORMAL: "devices.lockMode.NORMAL",
+  HOLD_OPEN: "devices.lockMode.HOLD_OPEN",
+  FIRE_RELEASE: "devices.lockMode.FIRE_RELEASE",
+  LOCKDOWN: "devices.lockMode.LOCKDOWN",
 };
 const exitTypes = {
-  BUTTON_REX: "出门按钮",
-  SLAVE_OSDP_CARD: "OSDP 副读卡器",
-  SLAVE_WIEGAND: "Wiegand 副读卡器",
-  MS5T18_FACE: "人脸终端",
+  BUTTON_REX: "devices.exitType.BUTTON_REX",
+  SLAVE_OSDP_CARD: "devices.exitType.SLAVE_OSDP_CARD",
+  SLAVE_WIEGAND: "devices.exitType.SLAVE_WIEGAND",
+  MS5T18_FACE: "devices.exitType.MS5T18_FACE",
 };
+const discoverySources = {
+  MDNS: "devices.discoverySource.MDNS",
+  RESCAN: "devices.discoverySource.RESCAN",
+};
+const tamperActions = {
+  LOCK_DOOR: "devices.tamper.LOCK_DOOR",
+  ZEROIZE: "devices.tamper.ZEROIZE",
+};
+const scopes = {
+  MAINT: "devices.scope.MAINT",
+  DEBUG: "devices.scope.DEBUG",
+  LOG: "devices.scope.LOG",
+};
+
 const defaultDoorConfig = {
   lock_relay_owner: "ENTRY_UNIT",
   mfa_mode: "NONE",
@@ -94,21 +113,21 @@ function doorConfig(door?: Door | null): DoorConfig {
 }
 const configOptions = {
   lock_relay_owner: {
-    ENTRY_UNIT: "进入侧主机",
-    EXIT_UNIT: "出门侧设备",
-    EXTERNAL_POWER_BOX: "外接电源控制箱",
+    ENTRY_UNIT: "devices.relayOwner.ENTRY_UNIT",
+    EXIT_UNIT: "devices.relayOwner.EXIT_UNIT",
+    EXTERNAL_POWER_BOX: "devices.relayOwner.EXTERNAL_POWER_BOX",
   },
   comm_mode: modes,
   mfa_mode: {
-    NONE: "关闭",
-    FACE_AND_CARD: "人脸 + 卡片",
-    FACE_AND_PIN: "人脸 + PIN",
+    NONE: "devices.close",
+    FACE_AND_CARD: "devices.mfa.FACE_AND_CARD",
+    FACE_AND_PIN: "devices.mfa.FACE_AND_PIN",
   },
   apb_mode: {
-    NONE: "关闭",
-    SOFT: "软防潜回",
-    HARD: "硬防潜回",
-    IN_COOLDOWN: "进门冷却",
+    NONE: "devices.close",
+    SOFT: "devices.apb.SOFT",
+    HARD: "devices.apb.HARD",
+    IN_COOLDOWN: "devices.apb.IN_COOLDOWN",
   },
 };
 const normalizeMac = (value: string) =>
@@ -120,19 +139,48 @@ function exitMacError(value: string, entryMac: string) {
       value.trim(),
     )
   )
-    return "请输入有效的出门端设备 MAC 地址。";
+    return "devices.error.invalidExitMac";
   if (normalizeMac(value) === normalizeMac(entryMac))
-    return "进门端与出门端设备 MAC 不能相同。";
+    return "devices.error.sameMac";
   return "";
 }
+// 字符串保存翻译 Key；Error 保存原始错误及可选翻译信息。
+type DeviceMessage = string | Error;
+type Notice = string | { provisionStatus: string };
+const provisionStates = {
+  NOT_REQUESTED: "devices.provision.NOT_REQUESTED",
+  QUEUED: "devices.provision.QUEUED",
+  DELIVERED: "devices.provision.DELIVERED",
+  ACKED: "devices.provision.ACKED",
+};
+function renderMessage(t: TFunction, message: DeviceMessage) {
+  return typeof message === "string"
+    ? message
+      ? t(message)
+      : ""
+    : getErrorText(t, message);
+}
+
 const show = (v: unknown) => (v == null || v === "" ? "—" : String(v));
-const time = (v?: string | null) =>
+const time = (v: string | null | undefined, locale: string) =>
   v && Number.isFinite(Date.parse(v))
-    ? new Date(v).toLocaleString("zh-CN")
+    ? new Date(v).toLocaleString(locale)
     : "—";
+function enumLabel(
+  t: TFunction,
+  options: Record<string, string>,
+  value?: string | null,
+) {
+  if (!value) return null;
+  const label = Object.prototype.hasOwnProperty.call(options, value)
+    ? options[value]
+    : undefined;
+  return label?.startsWith("devices.") ? t(label) : (label ?? value);
+}
 function Status({ value }: { value?: string }) {
+  const { t } = useTranslation();
   const color =
-    value === "ONLINE" || value === "可达"
+    value === "ONLINE" || value === "devices.reach.reachable"
       ? "text-success"
       : value === "ALARM"
         ? "text-danger"
@@ -142,8 +190,10 @@ function Status({ value }: { value?: string }) {
   return (
     <span className={`acs-status ${color}`}>
       {value && value in statuses
-        ? statuses[value as keyof typeof statuses]
-        : show(value)}
+        ? t(statuses[value as keyof typeof statuses])
+        : value?.startsWith("devices.reach.")
+          ? t(value)
+          : show(value)}
     </span>
   );
 }
@@ -160,6 +210,7 @@ function Overlay({
   busy?: boolean;
   dialog?: boolean;
 }) {
+  const { t } = useTranslation();
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const el = ref.current;
@@ -184,11 +235,21 @@ function Overlay({
             <h2 className="acs-title">{title}</h2>
             <button
               type="button"
-              className="acs-btn-outline !bg-transparent"
+              className="acs-icon-btn acs-close-btn"
+              aria-label={t("devices.close")}
               disabled={busy}
               onClick={close}
             >
-              X
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.7"
+                strokeLinecap="round"
+              >
+                <path d="M6 6l12 12M18 6L6 18" />
+              </svg>
             </button>
           </header>
           {children}
@@ -198,11 +259,12 @@ function Overlay({
   );
 }
 function Detail({ fields }: { fields: [string, unknown][] }) {
+  const { t } = useTranslation();
   return (
     <dl className="acs-detail-grid">
       {fields.map(([k, v]) => (
         <div key={k}>
-          <dt>{k}</dt>
+          <dt>{k.startsWith("devices.") ? t(k) : k}</dt>
           <dd>{show(v)}</dd>
         </div>
       ))}
@@ -210,20 +272,21 @@ function Detail({ fields }: { fields: [string, unknown][] }) {
   );
 }
 function DoorForm({
-  token,
+  // token,
   door,
   close,
   completed,
-  unauthorized,
+  // unauthorized,
 }: {
-  token?: string;
+  // token?: string;
   door: Door | null;
   close: () => void;
   completed: () => void;
-  unauthorized?: () => void;
+  // unauthorized?: () => void;
 }) {
+  const { t } = useTranslation();
   const [devices, setDevices] = useState<Device[] | null>(null);
-  const [deviceError, setDeviceError] = useState("");
+  const [deviceError, setDeviceError] = useState<DeviceMessage>("");
   const [config, setConfig] = useState<DoorConfig>(() => doorConfig(door));
   const changeConfig = <K extends keyof DoorConfig>(
     key: K,
@@ -237,51 +300,57 @@ function DoorForm({
   );
   const [exitMac, setExitMac] = useState(door?.exit_device_mac ?? "");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<DeviceMessage>("");
   const lock = useRef(false);
 
   useEffect(() => {
     if (door) return;
     const controller = new AbortController();
-    listAvailableDoorDevices(token, controller.signal)
+    // listAvailableDoorDevices(token, controller.signal)
+    listAvailableDoorDevices(undefined, controller.signal)
       .then((rows) => {
         if (!controller.signal.aborted) setDevices(rows);
       })
       .catch((e) => {
         if (controller.signal.aborted) return;
-        setDeviceError(e instanceof Error ? e.message : "读取可用设备失败。");
-        if (token && e instanceof ApiError && e.status === 401)
-          unauthorized?.();
+        setDeviceError(
+          e instanceof Error ? e : "devices.error.availableDevices",
+        );
+        // if (token && e instanceof ApiError && e.status === 401)
+        // unauthorized?.();
       });
     return () => controller.abort();
-  }, [door, token, unauthorized]);
+    // }, [door, token, unauthorized]);
+  }, [door]);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (lock.current || !token) return;
-    if (!code.trim() || !name.trim()) return setError("请填写门点代号和名称。");
+    // if (lock.current || !token) return;
+    if (lock.current) return;
+    if (!code.trim() || !name.trim())
+      return setError("devices.error.requiredDoor");
     if (!door && !devices?.some((d) => d.device_mac === mac))
-      return setError("请选择可绑定的门禁终端。");
+      return setError("devices.error.selectDoorReader");
     if (exit === "MS5T18_FACE") {
       const validation = exitMacError(exitMac, door?.device_mac ?? mac);
       if (validation) return setError(validation);
     }
     if (exit === "BUTTON_REX" && config.apb_mode === "HARD")
-      return setError("出门按钮不支持硬防潜回。");
+      return setError("devices.error.hardApb");
     if (
       [config.in_zone_id, config.out_zone_id].some(
         (v) => v != null && (!Number.isSafeInteger(v) || v <= 0),
       )
     )
-      return setError("请输入有效区域 ID。");
+      return setError("devices.error.invalidZone");
     if (exit === "BUTTON_REX" && config.counts_occupancy)
-      return setError("出门按钮不支持在场人数统计。");
+      return setError("devices.error.buttonOccupancy");
     if (
       config.counts_occupancy &&
       config.in_zone_id == null &&
       config.out_zone_id == null
     )
-      return setError("请配置在场计数所需的区域。");
+      return setError("devices.error.occupancyZone");
     if (
       ![
         config.in_cooldown_sec,
@@ -294,9 +363,9 @@ function DoorForm({
       config.in_exceeded_sec < 5 ||
       config.in_exceeded_sec > 600
     )
-      return setError("请检查硬件配置数值。");
+      return setError("devices.error.hardwareValues");
     if (door && (door.door_id == null || !Number.isInteger(door.version)))
-      return setError("门点缺少 ID 或版本号，无法编辑。");
+      return setError("devices.error.missingDoorVersion");
 
     lock.current = true;
     setBusy(true);
@@ -321,25 +390,27 @@ function DoorForm({
           ...changed,
           version: door.version!,
         };
-        await updateDoor(token, door.door_id!, body);
+        // await updateDoor(token, door.door_id!, body);
+        await updateDoor(undefined, door.door_id!, body);
       } else {
         const body: CreateDoorRequest = {
           ...fields,
           device_mac: mac,
           ...config,
         };
-        await createDoor(token, body);
+        // await createDoor(token, body);
+        await createDoor(undefined, body);
       }
       completed();
     } catch (e) {
       setError(
         e instanceof ApiError && e.status === 409
-          ? "门点代号或设备已被占用，或版本已变化，请刷新后重试。"
+          ? "devices.error.doorConflict"
           : e instanceof Error
-            ? e.message
-            : "保存门点失败。",
+            ? e
+            : "devices.error.saveDoor",
       );
-      if (e instanceof ApiError && e.status === 401) unauthorized?.();
+      // if (e instanceof ApiError && e.status === 401) unauthorized?.();
     } finally {
       lock.current = false;
       setBusy(false);
@@ -347,11 +418,15 @@ function DoorForm({
   }
 
   return (
-    <Overlay title={door ? "编辑门点" : "新增门点"} close={close} busy={busy}>
+    <Overlay
+      title={door ? t("devices.editDoor") : t("devices.addDoor")}
+      close={close}
+      busy={busy}
+    >
       <form className="acs-form" onSubmit={submit}>
         <fieldset disabled={busy} className="space-y-4">
           <label className="acs-label">
-            门点代号 <span className="text-danger">*</span>
+            {t("devices.doorCode")} <span className="text-danger">*</span>
             <input
               className="acs-control"
               required
@@ -360,7 +435,7 @@ function DoorForm({
             />
           </label>
           <label className="acs-label">
-            门点名称 <span className="text-danger">*</span>
+            {t("devices.doorName")} <span className="text-danger">*</span>
             <input
               className="acs-control"
               required
@@ -370,7 +445,7 @@ function DoorForm({
           </label>
           {door ? (
             <label className="acs-label">
-              进入侧主设备 MAC
+              {t("devices.entryMac")}
               <input
                 className="acs-control"
                 value={door.device_mac ?? ""}
@@ -379,14 +454,14 @@ function DoorForm({
             </label>
           ) : (
             <label className="acs-label">
-              进入侧主设备 <span className="text-danger">*</span>
+              {t("devices.entryDevice")} <span className="text-danger">*</span>
               <select
                 className="acs-control"
                 required
                 value={mac}
                 onChange={(e) => setMac(e.target.value)}
               >
-                <option value="">请选择未绑定的门禁终端</option>
+                <option value="">{t("devices.selectUnbound")}</option>
                 {(devices ?? []).map((d) => (
                   <option key={d.device_mac} value={d.device_mac}>
                     {d.device_name || d.device_mac}
@@ -394,22 +469,24 @@ function DoorForm({
                 ))}
               </select>
               {devices === null && !deviceError ? (
-                <span className="text-sm text-secondary">正在读取设备…</span>
+                <span className="text-sm text-secondary">
+                  {t("devices.loadingDevices")}
+                </span>
               ) : deviceError ? (
                 <span role="alert" className="text-sm text-danger">
-                  {deviceError}
+                  {renderMessage(t, deviceError)}
                 </span>
               ) : (
                 devices?.length === 0 && (
                   <span className="text-sm text-secondary">
-                    暂无可绑定的已纳管门禁终端。
+                    {t("devices.noBindableDevices")}
                   </span>
                 )
               )}
             </label>
           )}
           <label className="acs-label">
-            出门端设备类型 <span className="text-danger">*</span>
+            {t("devices.exitDeviceType")} <span className="text-danger">*</span>
             <select
               className="acs-control"
               value={exit ?? "BUTTON_REX"}
@@ -427,14 +504,14 @@ function DoorForm({
             >
               {Object.entries(exitTypes).map(([k, v]) => (
                 <option key={k} value={k}>
-                  {v}
+                  {v.startsWith("devices.") ? t(v) : v}
                 </option>
               ))}
             </select>
           </label>
           {exit === "MS5T18_FACE" && (
             <label className="acs-label">
-              出门端设备 MAC（选填）
+              {t("devices.exitMacOptional")}
               <input
                 className="acs-control"
                 value={exitMac}
@@ -444,19 +521,19 @@ function DoorForm({
           )}
           <details className="border-t border-border pt-3">
             <summary className="cursor-pointer text-sm font-semibold">
-              高级配置
+              {t("devices.advanced")}
             </summary>
             <div className="mt-3 space-y-4">
               {(
                 [
-                  ["lock_relay_owner", "继电器归属"],
-                  ["comm_mode", "通信方式"],
-                  ["mfa_mode", "MFA 模式"],
-                  ["apb_mode", "APB 模式"],
+                  ["lock_relay_owner", "devices.relayOwnerLabel"],
+                  ["comm_mode", "devices.commMode"],
+                  ["mfa_mode", "devices.mfaMode"],
+                  ["apb_mode", "devices.apbMode"],
                 ] as const
               ).map(([key, label]) => (
                 <label className="acs-label" key={key}>
-                  {label}
+                  {t(label)}
                   <select
                     className="acs-control"
                     value={config[key]}
@@ -477,7 +554,7 @@ function DoorForm({
                           exit === "BUTTON_REX"
                         }
                       >
-                        {v}
+                        {v.startsWith("devices.") ? t(v) : v}
                       </option>
                     ))}
                   </select>
@@ -485,13 +562,13 @@ function DoorForm({
               ))}
               {(
                 [
-                  ["relay_delay_ms", "继电器延迟（毫秒）", 0, undefined],
-                  ["in_cooldown_sec", "进门冷却时间（秒）", 0, 600],
-                  ["in_exceeded_sec", "门逾时阈值（秒）", 5, 600],
+                  ["relay_delay_ms", "devices.relayDelay", 0, undefined],
+                  ["in_cooldown_sec", "devices.inCooldown", 0, 600],
+                  ["in_exceeded_sec", "devices.exceeded", 5, 600],
                 ] as const
               ).map(([key, label, min, max]) => (
                 <label className="acs-label" key={key}>
-                  {label}
+                  {t(label)}
                   <input
                     className="acs-control"
                     type="number"
@@ -506,12 +583,12 @@ function DoorForm({
               ))}
               {(
                 [
-                  ["in_zone_id", "进入区域 ID"],
-                  ["out_zone_id", "离开区域 ID"],
+                  ["in_zone_id", "devices.inZone"],
+                  ["out_zone_id", "devices.outZone"],
                 ] as const
               ).map(([key, label]) => (
                 <label className="acs-label" key={key}>
-                  {label}
+                  {t(label)}
                   <input
                     className="acs-control"
                     type="number"
@@ -529,11 +606,14 @@ function DoorForm({
               ))}
               {(
                 [
-                  ["is_direction_inverted", "方向反转"],
-                  ["counts_occupancy", "计入区域在场人数"],
+                  ["is_direction_inverted", "devices.inverted"],
+                  ["counts_occupancy", "devices.countsOccupancy"],
                 ] as const
               ).map(([key, label]) => (
-                <label className="flex items-center gap-2 text-sm" key={key}>
+                <label
+                  className="flex items-center gap-2 text-sm leading-5"
+                  key={key}
+                >
                   <input
                     type="checkbox"
                     checked={config[key]}
@@ -544,7 +624,7 @@ function DoorForm({
                     }
                     onChange={(e) => changeConfig(key, e.target.checked)}
                   />
-                  {label}
+                  <span>{t(label)}</span>
                 </label>
               ))}
             </div>
@@ -552,7 +632,7 @@ function DoorForm({
         </fieldset>
         {error && (
           <p role="alert" className="acs-alert-danger">
-            {error}
+            {renderMessage(t, error)}
           </p>
         )}
         <div className="flex justify-end gap-2">
@@ -562,13 +642,113 @@ function DoorForm({
             disabled={busy}
             onClick={close}
           >
-            取消
+            {t("devices.cancel")}
           </button>
           <button
             className="acs-btn-primary"
-            disabled={!token || busy || (!door && (!devices?.length || !mac))}
+            // disabled={!token || busy || (!door && (!devices?.length || !mac))}
+            disabled={busy || (!door && (!devices?.length || !mac))}
           >
-            {busy ? "正在保存…" : "保存门点"}
+            {busy ? t("devices.saving") : t("devices.saveDoor")}
+          </button>
+        </div>
+      </form>
+    </Overlay>
+  );
+}
+
+function UnclaimForm({
+  device,
+  close,
+  completed,
+}: {
+  device: Device;
+  close: () => void;
+  completed: () => void;
+}) {
+  const { t } = useTranslation();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<DeviceMessage>("");
+  const lock = useRef(false);
+
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (lock.current || !device.device_mac) return;
+    const data = new FormData(e.currentTarget);
+    const reason = String(data.get("reason") ?? "").trim();
+    if (!reason || reason.length > 200)
+      return setError("devices.error.unclaimReason");
+
+    lock.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const r = await unclaimDevice(undefined, device.device_mac, {
+        reason,
+        purge: data.has("purge"),
+        revoke_cert: data.has("revoke_cert"),
+      });
+      if (r?.claim_status !== "PENDING")
+        throw new LocalizedError("devices.error.unclaimUnconfirmed");
+      completed();
+    } catch (e) {
+      setError(e instanceof Error ? e : "devices.error.unclaimFailed");
+    } finally {
+      lock.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Overlay title={t("devices.unclaim")} close={close} busy={busy}>
+      <Detail
+        fields={[
+          ["devices.deviceName", device.device_name],
+          ["MAC", device.device_mac],
+          ["devices.currentIp", device.ip_address],
+          ["devices.deviceType", enumLabel(t, roles, device.device_role)],
+        ]}
+      />
+      <form className="acs-form mt-5" onSubmit={submit}>
+        <fieldset disabled={busy} className="space-y-4">
+          <label className="acs-label">
+            {t("devices.unclaimReason")} <span className="text-danger">*</span>
+            <textarea
+              className="acs-control !h-24"
+              name="reason"
+              required
+              maxLength={200}
+            />
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" name="purge" />
+            {t("devices.unclaimPurge")}
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" name="revoke_cert" defaultChecked />
+            {t("devices.unclaimRevokeCert")}
+          </label>
+          <p className="text-sm text-secondary">{t("devices.unclaimNotice")}</p>
+        </fieldset>
+        {error && (
+          <p role="alert" className="acs-alert-danger mt-3">
+            {renderMessage(t, error)}
+          </p>
+        )}
+        <div className="flex justify-end gap-2">
+          <button
+            type="button"
+            className="acs-btn-outline"
+            disabled={busy}
+            onClick={close}
+          >
+            {t("devices.cancel")}
+          </button>
+          <button
+            className="acs-btn-primary"
+            disabled={busy || !device.device_mac}
+          >
+            {t(busy ? "devices.unclaiming" : "devices.confirmUnclaim")}
           </button>
         </div>
       </form>
@@ -578,19 +758,20 @@ function DoorForm({
 
 function ClaimForm({
   device,
-  token,
-  previewWrite = false,
+  // token,
+  // previewWrite = false,
   close,
   completed,
-  unauthorized,
+  // unauthorized,
 }: {
   device: Candidate;
-  token?: string;
-  previewWrite?: boolean;
+  // token?: string;
+  // previewWrite?: boolean;
   close: () => void;
-  completed: (message: string) => void;
-  unauthorized?: () => void;
+  completed: (message: Notice) => void;
+  // unauthorized?: () => void;
 }) {
+  const { t, i18n } = useTranslation();
   const [pin, setPin] = useState("");
   const [ip, setIp] = useState("");
   const [networkMode, setNetworkMode] = useState<"dhcp" | "static">("dhcp");
@@ -605,24 +786,42 @@ function ClaimForm({
   const [exitMac, setExitMac] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [suggesting, setSuggesting] = useState(false);
+  const [error, setError] = useState<DeviceMessage>("");
   const lock = useRef(false);
-  const canSubmit = Boolean(token) || (previewWrite && canPreviewClaim());
+  // const canSubmit = Boolean(token) || (previewWrite && canPreviewClaim());
+  async function requestSuggestedIp() {
+    if (lock.current || networkMode !== "static") return;
+    lock.current = true;
+    setSuggesting(true);
+    setError("");
+    try {
+      const result = await suggestStaticIp(undefined);
+      const address = result?.suggestions?.[0]?.address;
+      if (!address) throw new LocalizedError("devices.error.noSuggestedIp");
+      setIp(address);
+    } catch (e) {
+      setError(e instanceof Error ? e : "devices.error.suggestIpFailed");
+    } finally {
+      lock.current = false;
+      setSuggesting(false);
+    }
+  }
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (
-      !canSubmit ||
+      // !canSubmit ||
       !device.device_mac ||
       device.is_reachable !== true ||
       lock.current
     )
       return;
     if (!/^\d{6}$/.test(pin)) {
-      setError("请输入六位 PIN。");
+      setError("devices.error.pin");
       return;
     }
     if (networkMode === "static" && !ip.trim())
-      return setError("请输入固定 IP。");
+      return setError("devices.error.staticIp");
     if (
       networkMode === "static" &&
       ip.trim() &&
@@ -634,15 +833,15 @@ function ClaimForm({
           .every((x) => /^\d{1,3}$/.test(x) && Number(x) <= 255)
       )
     ) {
-      setError("请输入有效 IPv4 地址。");
+      setError("devices.error.invalidIp");
       return;
     }
     if (role === "DOOR_READER" && !confirmed) {
-      setError("请确认门点默认配置适用于现场。");
+      setError("devices.error.confirmDefaults");
       return;
     }
     if (role === "DOOR_READER" && (!doorCode.trim() || !doorName.trim())) {
-      setError("请完整填写门点配置。");
+      setError("devices.error.doorConfig");
       return;
     }
     if (role === "DOOR_READER" && exit === "MS5T18_FACE") {
@@ -673,21 +872,14 @@ function ClaimForm({
     setBusy(true);
     setError("");
     try {
-      const r = await claimDevice(token, device.device_mac, body, previewWrite);
+      // const r = await claimDevice(token, device.device_mac, body, previewWrite);
+      const r = await claimDevice(undefined, device.device_mac, body);
       if (r?.claim_status !== "CLAIMED")
-        throw new Error("后端未确认认领成功，请刷新核实。");
-      const states = {
-        NOT_REQUESTED: "未请求固定 IP",
-        QUEUED: "等待设备接收配置",
-        DELIVERED: "配置已送达，等待确认",
-        ACKED: "设备已确认配置",
-      };
-      completed(
-        `认领成功：${states[r.provision_status] ?? show(r.provision_status)}`,
-      );
+        throw new LocalizedError("devices.error.claimUnconfirmed");
+      completed({ provisionStatus: show(r.provision_status) });
     } catch (e) {
-      setError(e instanceof Error ? e.message : "认领失败");
-      if (token && e instanceof ApiError && e.status === 401) unauthorized?.();
+      setError(e instanceof Error ? e : "devices.error.claimFailed");
+      // if (token && e instanceof ApiError && e.status === 401) unauthorized?.();
     } finally {
       lock.current = false;
       setBusy(false);
@@ -695,19 +887,29 @@ function ClaimForm({
     }
   }
   return (
-    <Overlay title="设备认领" close={close} busy={busy}>
+    <Overlay
+      title={t("devices.claimTitle")}
+      close={close}
+      busy={busy || suggesting}
+    >
       <Detail
         fields={[
           ["MAC", device.device_mac],
-          ["当前 IP", device.ip_address],
+          ["devices.currentIp", device.ip_address],
           ["UID", device.device_uid],
-          ["PIN 上报时间", time(device.pin_reported_at)],
+          [
+            "devices.pinReportedAt",
+            time(
+              device.pin_reported_at,
+              i18n.resolvedLanguage || i18n.language,
+            ),
+          ],
         ]}
       />
       <form className="acs-form mt-5" onSubmit={submit}>
-        <fieldset disabled={busy} className="space-y-4">
+        <fieldset disabled={busy || suggesting} className="space-y-4">
           <label className="acs-label">
-            动态 PIN <span className="text-danger">*</span>
+            {t("devices.dynamicPin")} <span className="text-danger">*</span>
             <input
               className="acs-control"
               type="password"
@@ -723,7 +925,7 @@ function ClaimForm({
             />
           </label>
           <label className="acs-label">
-            网络配置
+            {t("devices.networkConfig")}
             <select
               className="acs-control"
               value={networkMode}
@@ -731,23 +933,35 @@ function ClaimForm({
                 setNetworkMode(e.target.value as typeof networkMode)
               }
             >
-              <option value="dhcp">DHCP 自动获取</option>
-              <option value="static">固定 IP</option>
+              <option value="dhcp">{t("devices.dhcp")}</option>
+              <option value="static">{t("devices.staticIp")}</option>
             </select>
           </label>
           {networkMode === "static" && (
-            <label className="acs-label">
-              固定 IP <span className="text-danger">*</span>
-              <input
-                className="acs-control"
-                required
-                value={ip}
-                onChange={(e) => setIp(e.target.value)}
-              />
-            </label>
+            <div className="acs-label">
+              <label htmlFor="claim-static-ip">
+                {t("devices.staticIp")} <span className="text-danger">*</span>
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id="claim-static-ip"
+                  className="acs-control min-w-0 flex-1"
+                  required
+                  value={ip}
+                  onChange={(e) => setIp(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="acs-btn-primary shrink-0 whitespace-nowrap"
+                  onClick={() => void requestSuggestedIp()}
+                >
+                  {t(suggesting ? "devices.suggestingIp" : "devices.suggestIp")}
+                </button>
+              </div>
+            </div>
           )}
           <label className="acs-label">
-            设备名称（选填）
+            {t("devices.nameOptional")}
             <input
               className="acs-control"
               maxLength={96}
@@ -756,7 +970,7 @@ function ClaimForm({
             />
           </label>
           <label className="acs-label">
-            设备类型
+            {t("devices.deviceType")}
             <select
               className="acs-control"
               value={role}
@@ -764,7 +978,7 @@ function ClaimForm({
             >
               {Object.entries(roles).map(([k, v]) => (
                 <option key={k} value={k}>
-                  {v}
+                  {v.startsWith("devices.") ? t(v) : v}
                 </option>
               ))}
             </select>
@@ -772,7 +986,7 @@ function ClaimForm({
           {role === "DOOR_READER" && (
             <>
               <label className="acs-label">
-                门点代号 <span className="text-danger">*</span>
+                {t("devices.doorCode")} <span className="text-danger">*</span>
                 <input
                   className="acs-control"
                   required
@@ -781,7 +995,7 @@ function ClaimForm({
                 />
               </label>
               <label className="acs-label">
-                门点名称 <span className="text-danger">*</span>
+                {t("devices.doorName")} <span className="text-danger">*</span>
                 <input
                   className="acs-control"
                   required
@@ -790,7 +1004,7 @@ function ClaimForm({
                 />
               </label>
               <label className="acs-label">
-                出门设备类型
+                {t("devices.claimExitType")}
                 <select
                   className="acs-control"
                   value={exit}
@@ -798,14 +1012,14 @@ function ClaimForm({
                 >
                   {Object.entries(exitTypes).map(([k, v]) => (
                     <option key={k} value={k}>
-                      {v}
+                      {v.startsWith("devices.") ? t(v) : v}
                     </option>
                   ))}
                 </select>
               </label>
               {exit === "MS5T18_FACE" && (
                 <label className="acs-label">
-                  出门设备 MAC（选填）
+                  {t("devices.claimExitMac")}
                   <input
                     className="acs-control"
                     value={exitMac}
@@ -814,8 +1028,7 @@ function ClaimForm({
                 </label>
               )}
               <p className="text-sm text-secondary">
-                其余门点参数采用契约默认值：入口继电器、IP/MQTT、无
-                MFA/APB、开锁 3000ms。请确认适用于现场。
+                {t("devices.defaultConfigNotice")}
               </p>
               <label className="flex items-center gap-2 text-sm">
                 <input
@@ -824,7 +1037,7 @@ function ClaimForm({
                   onChange={(e) => setConfirmed(e.target.checked)}
                   required
                 />
-                确认上述默认配置适用于现场
+                {t("devices.confirmDefaultConfig")}
               </label>
             </>
           )}
@@ -841,28 +1054,29 @@ function ClaimForm({
         )} */}
         {error && (
           <p role="alert" className="acs-alert-danger">
-            {error}
+            {renderMessage(t, error)}
           </p>
         )}
         <div className="flex justify-end gap-2">
           <button
             type="button"
             className="acs-btn-outline"
-            disabled={busy}
+            disabled={busy || suggesting}
             onClick={close}
           >
-            取消
+            {t("devices.cancel")}
           </button>
           <button
             className="acs-btn-primary"
             disabled={
-              !canSubmit ||
+              // !canSubmit ||
               busy ||
+              suggesting ||
               !device.device_mac ||
               device.is_reachable !== true
             }
           >
-            {busy ? "正在认领…" : "确认认领"}
+            {busy ? t("devices.claiming") : t("devices.confirmClaim")}
           </button>
         </div>
       </form>
@@ -870,39 +1084,40 @@ function ClaimForm({
   );
 }
 function QRForm({
-  token,
-  previewWrite = false,
+  // token,
+  // previewWrite = false,
   device,
   close,
-  unauthorized,
+  // unauthorized,
 }: {
-  token?: string;
-  previewWrite?: boolean;
+  // token?: string;
+  // previewWrite?: boolean;
   device?: Device;
   close: () => void;
-  unauthorized?: () => void;
+  // unauthorized?: () => void;
 }) {
+  const { t, i18n } = useTranslation();
   const maintenance = Boolean(device);
   const [scope, setScope] = useState<"MAINT" | "DEBUG" | "LOG">("MAINT");
   const [ttl, setTtl] = useState(30);
   const [quota, setQuota] = useState(50);
   const [zone, setZone] = useState("");
-  const [credential, setCredential] = useState("");
-  const [kind, setKind] = useState<"PASSWORD" | "TOTP">("PASSWORD");
+  // const [credential, setCredential] = useState("");
+  // const [kind, setKind] = useState<"PASSWORD" | "TOTP">("PASSWORD");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<DeviceMessage>("");
   type QRResult = Partial<BatchQR> & { device_mac?: string; scope?: string };
   const [qr, setQr] = useState<QRResult | null>(null);
   const [now, setNow] = useState(Date.now);
   const lock = useRef(false);
-  const action = String(
-    import.meta.env.VITE_BATCH_CLAIM_STEP_UP_ACTION ?? "",
-  ).trim();
-  const isPreviewWrite =
-    !maintenance && !token && previewWrite && canPreviewClaim();
-  const canGenerate = maintenance
-    ? Boolean(token && device?.device_mac)
-    : isPreviewWrite || Boolean(token && action);
+  // const action = String(
+  // import.meta.env.VITE_BATCH_CLAIM_STEP_UP_ACTION ?? "",
+  // ).trim();
+  // const isPreviewWrite =
+  // !maintenance && !token && previewWrite && canPreviewClaim();
+  // const canGenerate = maintenance
+  // ? Boolean(token && device?.device_mac)
+  // : isPreviewWrite || Boolean(token && action);
   const expiry = qr?.expires_at ? Date.parse(qr.expires_at) : 0;
   const remaining = Math.max(0, Math.ceil((expiry - now) / 1000));
   useEffect(() => {
@@ -912,78 +1127,117 @@ function QRForm({
   }, [qr]);
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (
-      !canGenerate ||
-      lock.current ||
-      (!maintenance && !isPreviewWrite && !credential)
-    )
-      return;
+    // if (
+    // !canGenerate ||
+    // lock.current ||
+    // (!maintenance && !isPreviewWrite && !credential)
+    // )
+    // return;
+    // 维修授权仍需正式登录；保留表单但不发起请求。
+    // if (maintenance || lock.current) return;
+    if (lock.current) return;
     if (
       !Number.isInteger(ttl) ||
       ttl < 1 ||
       ttl > (maintenance ? 60 : 120) ||
       (!maintenance && (!Number.isInteger(quota) || quota < 1 || quota > 500))
     ) {
-      setError(maintenance ? "请检查有效期。" : "请检查有效期和配额。");
+      setError(maintenance ? "devices.error.ttl" : "devices.error.ttlQuota");
       return;
     }
     lock.current = true;
     setBusy(true);
     setError("");
     try {
-      const body = {
-        ttl_minutes: ttl,
-        max_devices: quota,
-        ...(zone.trim() ? { zone_label: zone.trim() } : {}),
-      };
+      // const body = {
+      //   ttl_minutes: ttl,
+      //   max_devices: quota,
+      //   ...(zone.trim() ? { zone_label: zone.trim() } : {}),
+      // };
+      // // let result: QRResult | null;
+      // // if (maintenance) {
+      // // if (!token || !device?.device_mac)
+      // // throw new Error("请正式登录并选择设备。");
+      // // const response = await createMaintenanceQR(token, device.device_mac, {
+      // // scope,
+      // // ttl_minutes: ttl,
+      // // });
+      // // if (
+      // // !response ||
+      // // response.device_mac !== device.device_mac ||
+      // // response.scope !== scope
+      // // )
+      // // throw new Error("维修授权响应与所选设备或授权类型不匹配。");
+      // // result = { ...response };
+      // // } else if (isPreviewWrite) {
+      // // result = await createBatchQR(undefined, undefined, body, true);
+      // // } else {
+      // // if (!token || !action || !credential)
+      // // throw new Error("请正式登录并完成二次认证。");
+      // // const step = await stepUpAuth(token, {
+      // // reauth_credential: { type: kind, value: credential },
+      // // target_action: action,
+      // // });
+      // // if (!step?.step_up_token || step.authorized_action !== action)
+      // // throw new Error("二次认证未返回匹配的授权令牌。");
+      // // result = await createBatchQR(token, step.step_up_token, body);
+      // // }
+      // // 使用原 Demo 的真实批次认领接口，不构造认证令牌。
+      // const result: QRResult | null = await createBatchQR(
+      //   undefined,
+      //   undefined,
+      //   body,
+      // );
       let result: QRResult | null;
+
       if (maintenance) {
-        if (!token || !device?.device_mac)
-          throw new Error("请正式登录并选择设备。");
-        const response = await createMaintenanceQR(token, device.device_mac, {
-          scope,
-          ttl_minutes: ttl,
-        });
+        if (!device?.device_mac)
+          throw new LocalizedError("devices.error.missingMac");
+
+        const response = await createMaintenanceQR(
+          undefined,
+          device.device_mac,
+          {
+            scope,
+            ttl_minutes: ttl,
+          },
+        );
+
         if (
           !response ||
           response.device_mac !== device.device_mac ||
           response.scope !== scope
         )
-          throw new Error("维修授权响应与所选设备或授权类型不匹配。");
+          throw new LocalizedError("devices.error.maintenanceMismatch");
+
         result = { ...response };
-      } else if (isPreviewWrite) {
-        result = await createBatchQR(undefined, undefined, body, true);
       } else {
-        if (!token || !action || !credential)
-          throw new Error("请正式登录并完成二次认证。");
-        const step = await stepUpAuth(token, {
-          reauth_credential: { type: kind, value: credential },
-          target_action: action,
+        result = await createBatchQR(undefined, undefined, {
+          ttl_minutes: ttl,
+          max_devices: quota,
+          ...(zone.trim() ? { zone_label: zone.trim() } : {}),
         });
-        if (!step?.step_up_token || step.authorized_action !== action)
-          throw new Error("二次认证未返回匹配的授权令牌。");
-        result = await createBatchQR(token, step.step_up_token, body);
       }
       if (
         !result?.qr_payload ||
         !result.expires_at ||
         !Number.isFinite(Date.parse(result.expires_at))
       )
-        throw new Error("二维码响应不完整。");
+        throw new LocalizedError("devices.error.incompleteQr");
       setNow(Date.now());
       setQr(result);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "生成失败");
-      if (token && e instanceof ApiError && e.status === 401) unauthorized?.();
+      setError(e instanceof Error ? e : "devices.error.generateFailed");
+      // if (token && e instanceof ApiError && e.status === 401) unauthorized?.();
     } finally {
-      setCredential("");
+      // setCredential("");
       lock.current = false;
       setBusy(false);
     }
   }
   return (
     <Overlay
-      title={maintenance ? "单机离线维修 QR" : "批次 QR 认领"}
+      title={maintenance ? t("devices.maintenanceQr") : t("devices.batchQr")}
       dialog
       close={close}
       busy={busy}
@@ -1002,62 +1256,66 @@ function QRForm({
                 />
               </div>
               <p className="text-center text-sm">
-                剩余有效期：{Math.floor(remaining / 60)} 分 {remaining % 60} 秒
+                {t("devices.remaining", {
+                  minutes: Math.floor(remaining / 60),
+                  seconds: remaining % 60,
+                })}
               </p>
             </>
           ) : (
             <p role="status" className="text-center text-warning">
-              二维码已过期
+              {t("devices.qrExpired")}
             </p>
           )}
           <Detail
             fields={[
               ...(maintenance
                 ? ([
-                    ["设备 MAC", qr.device_mac],
-                    ["授权类型", qr.scope],
+                    ["devices.deviceMac", qr.device_mac],
+                    ["devices.scopeLabel", enumLabel(t, scopes, qr.scope)],
                   ] as [string, unknown][])
                 : ([
-                    ["最大认领数量", qr.max_devices],
-                    ["区域标签", qr.zone_label],
+                    ["devices.maxDevices", qr.max_devices],
+                    ["devices.zoneLabel", qr.zone_label],
                   ] as [string, unknown][])),
-              ["到期时间", time(qr.expires_at)],
+              [
+                "devices.expiresAt",
+                time(qr.expires_at, i18n.resolvedLanguage || i18n.language),
+              ],
             ]}
           />
-          <p className="text-sm text-secondary">
-            关闭窗口后，二维码在有效期内仍可使用
-          </p>
+          <p className="text-sm text-secondary">{t("devices.qrStillValid")}</p>
           {/* <button className="acs-btn-outline" onClick={close}>
             X
           </button> */}
         </div>
       ) : (
         <form className="acs-form" onSubmit={submit}>
-          <fieldset disabled={busy} className="space-y-4">
+          <fieldset disabled={busy} className="space-y-3">
             {maintenance && (
               <>
                 <Detail
                   fields={[
-                    ["设备名称", device?.device_name],
+                    ["devices.deviceName", device?.device_name],
                     ["MAC", device?.device_mac],
                   ]}
                 />
                 <label className="acs-label">
-                  授权类型
+                  {t("devices.scopeLabel")}
                   <select
                     className="acs-control"
                     value={scope}
                     onChange={(e) => setScope(e.target.value as typeof scope)}
                   >
-                    <option value="MAINT">维护模式</option>
-                    <option value="DEBUG">调试</option>
-                    <option value="LOG">导出日志</option>
+                    <option value="MAINT">{t("devices.scope.MAINT")}</option>
+                    <option value="DEBUG">{t("devices.scope.DEBUG")}</option>
+                    <option value="LOG">{t("devices.scope.LOG")}</option>
                   </select>
                 </label>
               </>
             )}
             <label className="acs-label">
-              有效期（分钟）
+              {t("devices.ttlMinutes")}
               <input
                 className="acs-control"
                 type="number"
@@ -1071,7 +1329,7 @@ function QRForm({
             {!maintenance && (
               <>
                 <label className="acs-label">
-                  最大认领数量
+                  {t("devices.maxDevices")}
                   <input
                     className="acs-control"
                     type="number"
@@ -1083,7 +1341,7 @@ function QRForm({
                   />
                 </label>
                 <label className="acs-label">
-                  区域标签（选填）
+                  {t("devices.zoneOptional")}
                   <input
                     className="acs-control"
                     maxLength={32}
@@ -1091,7 +1349,7 @@ function QRForm({
                     onChange={(e) => setZone(e.target.value)}
                   />
                 </label>
-                {!isPreviewWrite && (
+                {/* {!isPreviewWrite && (
                   <>
                     <label className="acs-label">
                       二次验证方式
@@ -1119,7 +1377,7 @@ function QRForm({
                       />
                     </label>
                   </>
-                )}
+                )} */}
               </>
             )}
           </fieldset>
@@ -1138,52 +1396,74 @@ function QRForm({
               尚未配置后端确认的批次认领二次验证动作码。
             </p>
           )} */}
+          {/* {maintenance && (
+            <p className="text-sm text-secondary">维修授权需正式登录后生成。</p>
+          )} */}
           {error && (
             <p role="alert" className="acs-alert-danger">
-              {error}
+              {renderMessage(t, error)}
             </p>
           )}
           <button
             className="acs-btn-primary w-full"
-            disabled={!canGenerate || busy}
+            // disabled={!canGenerate || busy}
+            // disabled={maintenance || busy}
+            disabled={busy}
           >
-            {maintenance || isPreviewWrite
+            {/* {maintenance || isPreviewWrite
               ? busy
                 ? "正在生成…"
                 : "生成二维码"
               : busy
                 ? "正在验证并生成…"
-                : "验证并生成二维码"}
+                : "验证并生成二维码"} */}
+            {busy ? t("devices.generating") : t("devices.generateQr")}
           </button>
         </form>
       )}
     </Overlay>
   );
 }
+// export default function DevicesPage({
+// token,
+// preview = false,
+// permissions = [],
+// onUnauthorized,
+// }: Props) {
+// const writeToken =
+// token && permissions.includes("ALL_PERMISSIONS") ? token : undefined;
+// const previewWrite = !token && preview && canPreviewClaim();
+// const canRead = Boolean(token) || (import.meta.env.DEV && preview);
+// 【Demo】直接初始化页面，不使用虚拟管理员。
+const pageTabs = [
+  ["doors", "devices.tabs.doors"],
+  ["registered", "devices.tabs.registered"],
+  ["pending", "devices.tabs.pending"],
+] as const;
+
 export default function DevicesPage({
-  token,
-  preview = false,
-  permissions = [],
-  onUnauthorized,
-}: Props) {
-  const writeToken =
-    token && permissions.includes("ALL_PERMISSIONS") ? token : undefined;
-  const previewWrite = !token && preview && canPreviewClaim();
-  const canRead = Boolean(token) || (import.meta.env.DEV && preview);
-  const [tab, setTab] = useState<Tab>("pending");
+  onBreadcrumbChange,
+}: { onBreadcrumbChange?: (label: string) => void } = {}) {
+  const { t, i18n } = useTranslation();
+  const [tab, setTab] = useState<Tab>("doors");
+  // 复用当前页签名称，同步到公共面包屑。
+  useLayoutEffect(() => {
+    onBreadcrumbChange?.(t(pageTabs.find(([id]) => id === tab)![1]));
+  }, [tab, t, onBreadcrumbChange]);
   const [doors, setDoors] = useState<Door[]>([]);
   const [doorLoading, setDoorLoading] = useState(false);
-  const [doorMessage, setDoorMessage] = useState("");
+  const [doorMessage, setDoorMessage] = useState<DeviceMessage>("");
   const [doorDetail, setDoorDetail] = useState<Door | null>(null);
   const [doorForm, setDoorForm] = useState<Door | null | undefined>(undefined);
-  const canOpenDoorForm =
-    Boolean(writeToken) || (!token && import.meta.env.DEV && preview);
+  // const canOpenDoorForm =
+  // Boolean(writeToken) || (!token && import.meta.env.DEV && preview);
   const doorRequest = useRef<AbortController | null>(null);
   const [doorRequestState, setDoorRequestState] = useState<{
     edit: boolean;
-    error?: string;
+    error?: DeviceMessage;
   } | null>(null);
-  useEffect(() => () => doorRequest.current?.abort(), [token]);
+  // useEffect(() => () => doorRequest.current?.abort(), [token]);
+  useEffect(() => () => doorRequest.current?.abort(), []);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [revision, setRevision] = useState(0);
@@ -1200,10 +1480,11 @@ export default function DevicesPage({
   const [pendingKeyword, setPendingKeyword] = useState("");
   const [reach, setReach] = useState("");
   const [detail, setDetail] = useState<Device | null>(null);
+  const [unclaim, setUnclaim] = useState<Device | null>(null);
   const [claim, setClaim] = useState<Candidate | null>(null);
   const [qrOpen, setQrOpen] = useState(false);
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState<Notice>("");
   // 操作成功提示在 3 秒后自动清除。
   useEffect(() => {
     if (!notice) return;
@@ -1215,7 +1496,7 @@ export default function DevicesPage({
     return () => window.clearTimeout(timer);
   }, [notice]);
   const [result, setResult] = useState<{
-    token?: string;
+    // token?: string;
     tab: Tab;
     revision: number;
     page: number;
@@ -1224,21 +1505,22 @@ export default function DevicesPage({
     candidates: Candidate[];
     total: number;
     subnet?: string;
-    message: string;
+    message: DeviceMessage;
   } | null>(null);
   // 只有已纳管设备使用 Go 分页；其余页签在本地分页。
   const requestPage = tab === "registered" ? page : 1;
   const requestSize = tab === "registered" ? pageSize : 10;
   const current =
     result &&
-    result.token === token &&
+    // result.token === token &&
     result.tab === tab &&
     result.revision === revision &&
     result.page === requestPage &&
     result.pageSize === requestSize
       ? result
       : null;
-  const loading = canRead && !current;
+  // const loading = canRead && !current;
+  const loading = !current;
   const candidates = (current?.candidates ?? []).filter(
     (d) =>
       [d.device_mac, d.device_uid, d.ip_address].some((v) =>
@@ -1269,10 +1551,11 @@ export default function DevicesPage({
   const start = (visiblePage - 1) * pageSize;
 
   useEffect(() => {
-    if (!canRead) return;
+    // if (!canRead) return;
     const controller = new AbortController();
+    let timer: number | undefined;
     const request = {
-      token,
+      // token,
       tab,
       revision,
       page: requestPage,
@@ -1283,17 +1566,20 @@ export default function DevicesPage({
         if (tab === "doors") {
           setDoorLoading(true);
           setDoorMessage("");
-          const rows = await listDoors(token, controller.signal);
+          // const rows = await listDoors(token, controller.signal);
+          const rows = await listDoors(undefined, controller.signal);
           if (controller.signal.aborted) return;
-          if (!Array.isArray(rows)) throw new Error("门点列表响应格式异常。");
+          if (!Array.isArray(rows))
+            throw new LocalizedError("devices.error.invalidDoorList");
           setDoors(rows);
           return;
         }
         if (tab === "pending") {
-          const r = await listCandidates(token, controller.signal);
+          // const r = await listCandidates(token, controller.signal);
+          const r = await listCandidates(undefined, controller.signal);
           if (controller.signal.aborted) return;
           if (!Array.isArray(r?.candidates))
-            throw new Error("候选设备响应格式异常。");
+            throw new LocalizedError("devices.error.invalidCandidates");
           const rows = r.candidates.filter((d) => d.is_registered === false);
           setResult({
             ...request,
@@ -1305,13 +1591,14 @@ export default function DevicesPage({
           });
         } else {
           const r = await listDevices(
-            token,
+            // token,
+            undefined,
             { ...filters, page: requestPage, page_size: requestSize },
             controller.signal,
           );
           if (controller.signal.aborted) return;
           if (!Array.isArray(r?.items))
-            throw new Error("设备列表响应格式异常。");
+            throw new LocalizedError("devices.error.invalidDeviceList");
           setResult({
             ...request,
             devices: r.items,
@@ -1323,34 +1610,40 @@ export default function DevicesPage({
       } catch (e) {
         if (controller.signal.aborted) return;
         if (tab === "doors") {
-          setDoorMessage(e instanceof Error ? e.message : "读取门点失败。");
+          setDoorMessage(e instanceof Error ? e : "devices.error.loadDoors");
         } else {
           setResult({
             ...request,
             devices: [],
             candidates: [],
             total: 0,
-            message: e instanceof Error ? e.message : "读取设备失败。",
+            message: e instanceof Error ? e : "devices.error.loadDevices",
           });
         }
-        if (token && e instanceof ApiError && e.status === 401)
-          onUnauthorized?.();
+        // if (token && e instanceof ApiError && e.status === 401)
+        // onUnauthorized?.();
       } finally {
         if (tab === "doors" && !controller.signal.aborted)
           setDoorLoading(false);
+        // 待认领设备每 5 秒自动刷新。
+        if (tab === "pending" && !controller.signal.aborted)
+          timer = window.setTimeout(load, 5000);
       }
     }
     void load();
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
   }, [
-    canRead,
-    token,
+    // canRead,
+    // token,
     tab,
     revision,
     requestPage,
     requestSize,
     filters,
-    onUnauthorized,
+    // onUnauthorized,
   ]);
   function closeDoorRequest() {
     doorRequest.current?.abort();
@@ -1363,9 +1656,10 @@ export default function DevicesPage({
     doorRequest.current = controller;
     setDoorRequestState({ edit });
     try {
-      const latest = await getDoor(token, door.door_id, controller.signal);
+      // const latest = await getDoor(token, door.door_id, controller.signal);
+      const latest = await getDoor(undefined, door.door_id, controller.signal);
       if (controller.signal.aborted) return;
-      if (!latest) throw new Error("门点详情为空。");
+      if (!latest) throw new LocalizedError("devices.error.emptyDoor");
       if (
         edit &&
         (!latest.door_code ||
@@ -1373,7 +1667,7 @@ export default function DevicesPage({
           !latest.exit_device_type ||
           !Number.isInteger(latest.version))
       )
-        throw new Error("门点详情缺少必要字段，无法编辑。");
+        throw new LocalizedError("devices.error.invalidDoorDetail");
       setDoorRequestState(null);
       if (edit) setDoorForm(latest);
       else setDoorDetail(latest);
@@ -1381,10 +1675,10 @@ export default function DevicesPage({
       if (controller.signal.aborted) return;
       setDoorRequestState({
         edit,
-        error: e instanceof Error ? e.message : "读取门点详情失败。",
+        error: e instanceof Error ? e : "devices.error.loadDoorDetail",
       });
-      if (token && e instanceof ApiError && e.status === 401)
-        onUnauthorized?.();
+      // if (token && e instanceof ApiError && e.status === 401)
+      // onUnauthorized?.();
     }
   }
 
@@ -1417,15 +1711,9 @@ export default function DevicesPage({
     setRevision((v) => v + 1);
   }
   return (
-    <section aria-label="设备发现与认领" className="acs-panel acs-page">
+    <section aria-label={t("devices.pageLabel")} className="acs-panel acs-page">
       <div className="acs-panel-header acs-panel-header-tabs">
-        {(
-          [
-            ["doors", "门点管理"],
-            ["registered", "已纳管设备"],
-            ["pending", "待认领设备"],
-          ] as const
-        ).map(([id, label]) => (
+        {pageTabs.map(([id, label]) => (
           <button
             key={id}
             type="button"
@@ -1433,17 +1721,18 @@ export default function DevicesPage({
             className={`acs-tab ${tab === id ? "acs-tab-active" : ""}`}
             onClick={() => switchTab(id)}
           >
-            {label}
+            {t(label)}
           </button>
         ))}
 
         <button
           type="button"
           className="acs-refresh-btn ml-auto self-center"
-          title="刷新列表"
-          aria-label="刷新列表"
+          title={t("devices.refresh")}
+          aria-label={t("devices.refresh")}
           aria-busy={tab === "doors" ? doorLoading : loading}
-          disabled={!canRead || (tab === "doors" ? doorLoading : loading)}
+          // disabled={!canRead || (tab === "doors" ? doorLoading : loading)}
+          disabled={tab === "doors" ? doorLoading : loading}
           onClick={() => {
             setRevision((v) => v + 1);
           }}
@@ -1495,110 +1784,108 @@ export default function DevicesPage({
         >
           <input
             name="keyword"
-            aria-label="搜索门点"
+            aria-label={t("devices.searchDoor")}
             className="acs-control"
-            placeholder="门点代号 / 名称 / MAC"
+            placeholder={t("devices.searchDoorPlaceholder")}
             defaultValue={doorFilters.keyword}
           />
           <select
             name="status"
-            aria-label="门点状态"
+            aria-label={t("devices.doorStatus")}
             className="acs-control"
             defaultValue={doorFilters.status}
           >
-            <option value="">全部状态</option>
+            <option value="">{t("devices.allStatuses")}</option>
             {Object.entries(statuses).map(([k, v]) => (
               <option key={k} value={k}>
-                {v}
+                {v.startsWith("devices.") ? t(v) : v}
               </option>
             ))}
           </select>
           <select
             name="exit"
-            aria-label="出门端类型"
+            aria-label={t("devices.exitTypeLabel")}
             className="acs-control"
             defaultValue={doorFilters.exit}
           >
-            <option value="">全部出门端类型</option>
+            <option value="">{t("devices.allExitTypes")}</option>
             {Object.entries(exitTypes).map(([k, v]) => (
               <option key={k} value={k}>
-                {v}
+                {v.startsWith("devices.") ? t(v) : v}
               </option>
             ))}
           </select>
           <div className="acs-filter-actions xl:col-span-2">
-            <button className="acs-btn-primary" disabled={!canRead}>
-              查询
-            </button>
+            {/* <button className="acs-btn-primary" disabled={!canRead}> */}
+            <button className="acs-btn-primary">{t("devices.query")}</button>
             <button type="reset" className="acs-btn-outline">
-              重置
+              {t("devices.reset")}
             </button>
-            {canOpenDoorForm && (
-              <button
-                type="button"
-                className="acs-btn-primary "
-                onClick={() => setDoorForm(null)}
-              >
-                新增门点
-              </button>
-            )}
+            {/* {canOpenDoorForm && ( */}
+            <button
+              type="button"
+              className="acs-btn-primary "
+              onClick={() => setDoorForm(null)}
+            >
+              {t("devices.addDoor")}
+            </button>
+            {/* )} */}
           </div>
         </form>
       ) : tab === "registered" ? (
         <form className="acs-filter-bar" onSubmit={query}>
           <input
-            aria-label="搜索设备"
+            aria-label={t("devices.searchDevice")}
             className="acs-control"
-            placeholder="设备名称 / MAC"
+            placeholder={t("devices.searchDevicePlaceholder")}
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
           />
           <select
-            aria-label="设备类型"
+            aria-label={t("devices.deviceType")}
             className="acs-control"
             value={role}
             onChange={(e) => setRole(e.target.value as typeof role)}
           >
-            <option value="">全部设备类型</option>
+            <option value="">{t("devices.allDeviceTypes")}</option>
             {Object.entries(roles).map(([k, v]) => (
               <option key={k} value={k}>
-                {v}
+                {v.startsWith("devices.") ? t(v) : v}
               </option>
             ))}
           </select>
           <select
-            aria-label="设备状态"
+            aria-label={t("devices.deviceStatus")}
             className="acs-control"
             value={status}
             onChange={(e) => setStatus(e.target.value as typeof status)}
           >
-            <option value="">全部状态</option>
+            <option value="">{t("devices.allStatuses")}</option>
             {Object.entries(statuses).map(([k, v]) => (
               <option key={k} value={k}>
-                {v}
+                {v.startsWith("devices.") ? t(v) : v}
               </option>
             ))}
           </select>
           <input
-            aria-label="厂区 ID"
+            aria-label={t("devices.siteId")}
             className="acs-control"
-            placeholder="厂区 ID"
+            placeholder={t("devices.siteId")}
             value={site}
             onChange={(e) => setSite(e.target.value)}
           />
           <div className="acs-filter-actions">
-            <button className="acs-btn-primary" disabled={!canRead}>
-              查询
-            </button>
+            {/* <button className="acs-btn-primary" disabled={!canRead}> */}
+            <button className="acs-btn-primary">{t("devices.query")}</button>
             <button type="button" className="acs-btn-outline" onClick={reset}>
-              重置
+              {t("devices.reset")}
             </button>
           </div>
         </form>
       ) : (
         <div className="acs-filter-bar">
           <input
-            aria-label="搜索候选设备"
+            aria-label={t("devices.searchCandidate")}
             className="acs-control"
             placeholder="MAC / UID / IP"
             value={pendingKeyword}
@@ -1608,7 +1895,7 @@ export default function DevicesPage({
             }}
           />
           <select
-            aria-label="可达状态"
+            aria-label={t("devices.reachStatus")}
             className="acs-control"
             value={reach}
             onChange={(e) => {
@@ -1616,9 +1903,9 @@ export default function DevicesPage({
               setPage(1);
             }}
           >
-            <option value="">全部状态</option>
-            <option value="yes">可达</option>
-            <option value="no">不可达</option>
+            <option value="">{t("devices.allStatuses")}</option>
+            <option value="yes">{t("devices.reach.reachable")}</option>
+            <option value="no">{t("devices.reach.unreachable")}</option>
           </select>
           <div className="acs-filter-actions xl:col-span-3">
             <button
@@ -1626,33 +1913,38 @@ export default function DevicesPage({
               className="acs-btn-primary"
               onClick={() => setQrOpen(true)}
             >
-              批次 QR 认领
+              {t("devices.batchQr")}
             </button>
           </div>
         </div>
       )}
       {notice && (
         <p role="status" className="py-2 text-sm text-success">
-          {notice}
+          {typeof notice === "string"
+            ? t(notice)
+            : t("devices.claimSuccess", {
+                status: enumLabel(t, provisionStates, notice.provisionStatus),
+              })}
         </p>
       )}
-      {!canRead ? (
+      {/* {!canRead ? (
         <p className="py-5 text-secondary">请登录后读取设备列表。</p>
-      ) : tab === "doors" && doorLoading ? (
+      ) : tab === "doors" && doorLoading ? ( */}
+      {tab === "doors" && doorLoading ? (
         <p role="status" className="py-5 text-secondary">
-          正在读取门点…
+          {t("devices.loadingDoors")}
         </p>
       ) : tab === "doors" && doorMessage ? (
         <p role="alert" className="acs-alert-danger">
-          {doorMessage}
+          {renderMessage(t, doorMessage)}
         </p>
       ) : tab !== "doors" && loading ? (
         <p role="status" className="py-5 text-secondary">
-          正在读取设备…
+          {t("devices.loadingDevices")}
         </p>
       ) : tab !== "doors" && current?.message ? (
         <p role="alert" className="acs-alert-danger">
-          {current.message}
+          {renderMessage(t, current.message)}
         </p>
       ) : (
         <>
@@ -1667,17 +1959,17 @@ export default function DevicesPage({
                 <thead>
                   <tr>
                     {[
-                      "门点代号",
-                      "门点名称",
-                      "进入侧主设备 MAC",
-                      "出门端类型",
-                      "通信方式",
-                      "状态",
-                      "控制模式",
-                      "操作",
+                      "devices.doorCode",
+                      "devices.doorName",
+                      "devices.entryMac",
+                      "devices.exitTypeLabel",
+                      "devices.commMode",
+                      "devices.statusLabel",
+                      "devices.lockModeLabel",
+                      "devices.actions",
                     ].map((h) => (
                       <th key={h} scope="col">
-                        {h}
+                        {h.startsWith("devices.") ? t(h) : h}
                       </th>
                     ))}
                   </tr>
@@ -1689,9 +1981,7 @@ export default function DevicesPage({
                       <td>{show(door.door_name)}</td>
                       <td>{show(door.device_mac)}</td>
                       <td>
-                        {exitTypes[
-                          door.exit_device_type as keyof typeof exitTypes
-                        ] ?? show(door.exit_device_type)}
+                        {enumLabel(t, exitTypes, door.exit_device_type) ?? "—"}
                       </td>
                       <td>
                         {door.comm_mode
@@ -1703,9 +1993,7 @@ export default function DevicesPage({
                       </td>
                       <td>
                         {door.lock_mode
-                          ? (doorModes[
-                              door.lock_mode as keyof typeof doorModes
-                            ] ?? door.lock_mode)
+                          ? enumLabel(t, doorModes, door.lock_mode)
                           : "—"}
                       </td>
                       <td>
@@ -1714,17 +2002,17 @@ export default function DevicesPage({
                           className="acs-btn-outline !bg-transparent"
                           onClick={() => void openDoorDetail(door)}
                         >
-                          详情
+                          {t("devices.detail")}
                         </button>
-                        {canOpenDoorForm && (
-                          <button
-                            type="button"
-                            className="acs-btn-outline !bg-transparent ml-2"
-                            onClick={() => void openDoorDetail(door, true)}
-                          >
-                            编辑
-                          </button>
-                        )}
+                        {/* {canOpenDoorForm && ( */}
+                        <button
+                          type="button"
+                          className="acs-btn-outline !bg-transparent ml-2"
+                          onClick={() => void openDoorDetail(door, true)}
+                        >
+                          {t("devices.edit")}
+                        </button>
+                        {/* )} */}
                       </td>
                     </tr>
                   ))}
@@ -1732,7 +2020,7 @@ export default function DevicesPage({
               </table>
               {filteredDoors.length === 0 && (
                 <p className="py-5 text-center text-sm text-secondary">
-                  暂无门点
+                  {t("devices.noDoors")}
                 </p>
               )}
             </div>
@@ -1743,30 +2031,30 @@ export default function DevicesPage({
                   <tr>
                     {(tab === "registered"
                       ? [
-                          "设备名称",
-                          "MAC 地址",
-                          "IP 地址",
-                          "设备类型",
-                          "通信方式",
-                          "固件版本",
-                          "状态",
-                          "最后心跳时间",
-                          "操作",
+                          "devices.deviceName",
+                          "devices.macAddress",
+                          "devices.ipAddress",
+                          "devices.deviceType",
+                          "devices.commMode",
+                          "devices.firmware",
+                          "devices.statusLabel",
+                          "devices.lastHeartbeatAt",
+                          "devices.actions",
                         ]
                       : [
-                          "MAC 地址",
+                          "devices.macAddress",
                           "UID",
-                          "IP 地址",
-                          "固件版本",
-                          "可达状态",
-                          "发现来源",
-                          "最近发现时间",
-                          "PIN 上报时间",
-                          "操作",
+                          "devices.ipAddress",
+                          "devices.firmware",
+                          "devices.reachStatus",
+                          "devices.source",
+                          "devices.lastSeen",
+                          "devices.pinReportedAt",
+                          "devices.actions",
                         ]
                     ).map((h) => (
                       <th key={h} scope="col">
-                        {h}
+                        {h.startsWith("devices.") ? t(h) : h}
                       </th>
                     ))}
                   </tr>
@@ -1780,7 +2068,7 @@ export default function DevicesPage({
                           <td>{show(d.ip_address)}</td>
                           <td>
                             {d.device_role
-                              ? (roles[d.device_role] ?? d.device_role)
+                              ? enumLabel(t, roles, d.device_role)
                               : "—"}
                           </td>
                           <td>
@@ -1793,14 +2081,25 @@ export default function DevicesPage({
                             <Status value={d.status} />
                           </td>
                           <td className="whitespace-nowrap">
-                            {time(d.last_heartbeat)}
+                            {time(
+                              d.last_heartbeat,
+                              i18n.resolvedLanguage || i18n.language,
+                            )}
                           </td>
-                          <td>
+                          <td className="whitespace-nowrap">
                             <button
                               className="acs-btn-outline !bg-transparent"
                               onClick={() => setDetail(d)}
                             >
-                              详情
+                              {t("devices.detail")}
+                            </button>
+                            <button
+                              type="button"
+                              className="acs-btn-outline !bg-transparent ml-2"
+                              disabled={!d.device_mac}
+                              onClick={() => setUnclaim(d)}
+                            >
+                              {t("devices.unclaim")}
                             </button>
                           </td>
                         </tr>
@@ -1815,19 +2114,27 @@ export default function DevicesPage({
                             <Status
                               value={
                                 d.is_reachable === true
-                                  ? "可达"
+                                  ? "devices.reach.reachable"
                                   : d.is_reachable === false
-                                    ? "不可达"
-                                    : "未知"
+                                    ? "devices.reach.unreachable"
+                                    : "devices.reach.unknown"
                               }
                             />
                           </td>
-                          <td>{show(d.source)}</td>
-                          <td className="whitespace-nowrap">
-                            {time(d.last_seen_at)}
+                          <td>
+                            {enumLabel(t, discoverySources, d.source) ?? "—"}
                           </td>
                           <td className="whitespace-nowrap">
-                            {time(d.pin_reported_at)}
+                            {time(
+                              d.last_seen_at,
+                              i18n.resolvedLanguage || i18n.language,
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap">
+                            {time(
+                              d.pin_reported_at,
+                              i18n.resolvedLanguage || i18n.language,
+                            )}
                           </td>
                           <td>
                             <button
@@ -1837,7 +2144,7 @@ export default function DevicesPage({
                               }
                               onClick={() => setClaim(d)}
                             >
-                              认领
+                              {t("devices.claim")}
                             </button>
                           </td>
                         </tr>
@@ -1851,7 +2158,9 @@ export default function DevicesPage({
               ? candidates.length
               : (current?.devices.length ?? 0)) === 0 && (
               <p className="py-5 text-center text-sm text-secondary">
-                {tab === "pending" ? "暂无待认领设备" : "暂无已纳管设备"}
+                {tab === "pending"
+                  ? t("devices.noPending")
+                  : t("devices.noRegistered")}
               </p>
             )}
           <Pagination
@@ -1868,101 +2177,127 @@ export default function DevicesPage({
       )}
       {doorRequestState && (
         <Overlay
-          title={doorRequestState.edit ? "编辑门点" : "门点详情"}
+          title={
+            doorRequestState.edit
+              ? t("devices.editDoor")
+              : t("devices.doorDetail")
+          }
           close={closeDoorRequest}
         >
           {doorRequestState.error ? (
             <p role="alert" className="acs-alert-danger">
-              {doorRequestState.error}
+              {renderMessage(t, doorRequestState.error)}
             </p>
           ) : (
             <p role="status" className="text-secondary">
-              正在读取门点…
+              {t("devices.loadingDoors")}
             </p>
           )}
         </Overlay>
       )}
-      {doorForm !== undefined && canOpenDoorForm && (
+      {/* {doorForm !== undefined && canOpenDoorForm && ( */}
+      {doorForm !== undefined && (
         <DoorForm
-          token={writeToken}
+          // token={writeToken}
           door={doorForm}
           close={() => setDoorForm(undefined)}
-          unauthorized={onUnauthorized}
+          // unauthorized={onUnauthorized}
           completed={() => {
             setDoorForm(undefined);
             setDoorDetail(null);
-            setNotice(doorForm ? "门点已更新。" : "门点已新增。");
+            setNotice(doorForm ? "devices.doorUpdated" : "devices.doorCreated");
             setRevision((v) => v + 1);
           }}
         />
       )}
       {doorDetail && (
-        <Overlay title="门点详情" close={() => setDoorDetail(null)}>
+        <Overlay
+          title={t("devices.doorDetail")}
+          close={() => setDoorDetail(null)}
+        >
           <Detail
             fields={[
-              ["门点 ID", doorDetail.door_id],
-              ["门点代号", doorDetail.door_code],
-              ["门点名称", doorDetail.door_name],
-              ["进入侧主设备 MAC", doorDetail.device_mac],
+              ["devices.doorId", doorDetail.door_id],
+              ["devices.doorCode", doorDetail.door_code],
+              ["devices.doorName", doorDetail.door_name],
+              ["devices.entryMac", doorDetail.device_mac],
               [
-                "出门端类型",
+                "devices.exitTypeLabel",
                 doorDetail.exit_device_type
-                  ? (exitTypes[
-                      doorDetail.exit_device_type as keyof typeof exitTypes
-                    ] ?? doorDetail.exit_device_type)
+                  ? enumLabel(t, exitTypes, doorDetail.exit_device_type)
                   : null,
               ],
               [
-                "门点状态",
+                "devices.doorStatus",
                 doorDetail.status
-                  ? (statuses[doorDetail.status as keyof typeof statuses] ??
-                    doorDetail.status)
+                  ? enumLabel(t, statuses, doorDetail.status)
                   : null,
               ],
               [
-                "控制模式",
+                "devices.lockModeLabel",
                 doorDetail.lock_mode
-                  ? (doorModes[
-                      doorDetail.lock_mode as keyof typeof doorModes
-                    ] ?? doorDetail.lock_mode)
+                  ? enumLabel(t, doorModes, doorDetail.lock_mode)
                   : null,
               ],
-              ["模式变更时间", time(doorDetail.lock_mode_changed_at)],
-              ["模式变更管理员 ID", doorDetail.lock_mode_changed_by],
-              ["出门端 MAC", doorDetail.exit_device_mac],
-              ["继电器归属", doorDetail.lock_relay_owner],
-              ["通信方式", doorDetail.comm_mode],
-              ["MFA 模式", doorDetail.mfa_mode],
-              ["APB 模式", doorDetail.apb_mode],
-              ["冷却时间（秒）", doorDetail.in_cooldown_sec],
-              ["门逾时阈值（秒）", doorDetail.in_exceeded_sec],
-              ["继电器延迟（毫秒）", doorDetail.relay_delay_ms],
               [
-                "方向反转",
+                "devices.modeChangedAt",
+                time(
+                  doorDetail.lock_mode_changed_at,
+                  i18n.resolvedLanguage || i18n.language,
+                ),
+              ],
+              ["devices.modeChangedBy", doorDetail.lock_mode_changed_by],
+              ["devices.exitMac", doorDetail.exit_device_mac],
+              [
+                "devices.relayOwnerLabel",
+                enumLabel(
+                  t,
+                  configOptions.lock_relay_owner,
+                  doorDetail.lock_relay_owner,
+                ),
+              ],
+              [
+                "devices.commMode",
+                enumLabel(t, configOptions.comm_mode, doorDetail.comm_mode),
+              ],
+              [
+                "devices.mfaMode",
+                enumLabel(t, configOptions.mfa_mode, doorDetail.mfa_mode),
+              ],
+              [
+                "devices.apbMode",
+                enumLabel(t, configOptions.apb_mode, doorDetail.apb_mode),
+              ],
+              ["devices.cooldown", doorDetail.in_cooldown_sec],
+              ["devices.exceeded", doorDetail.in_exceeded_sec],
+              ["devices.relayDelay", doorDetail.relay_delay_ms],
+              [
+                "devices.inverted",
                 doorDetail.is_direction_inverted == null
                   ? null
                   : doorDetail.is_direction_inverted
-                    ? "是"
-                    : "否",
+                    ? t("devices.yes")
+                    : t("devices.no"),
               ],
               [
-                "计入在场人数",
+                "devices.occupancy",
                 doorDetail.counts_occupancy == null
                   ? null
                   : doorDetail.counts_occupancy
-                    ? "是"
-                    : "否",
+                    ? t("devices.yes")
+                    : t("devices.no"),
               ],
-              ["进入区域 ID", doorDetail.in_zone_id],
-              ["离开区域 ID", doorDetail.out_zone_id],
-              ["版本", doorDetail.version],
+              ["devices.inZone", doorDetail.in_zone_id],
+              ["devices.outZone", doorDetail.out_zone_id],
+              ["devices.version", doorDetail.version],
             ]}
           />
         </Overlay>
       )}
-      {detail && (!maintenanceOpen || !writeToken) && (
+      {/* {detail && (!maintenanceOpen || !writeToken) && ( */}
+      {detail && !maintenanceOpen && (
         <Overlay
-          title="设备详情"
+          title={t("devices.deviceDetail")}
           close={() => {
             setMaintenanceOpen(false);
             setDetail(null);
@@ -1970,69 +2305,88 @@ export default function DevicesPage({
         >
           <Detail
             fields={[
-              ["设备名称", detail.device_name],
+              ["devices.deviceName", detail.device_name],
               ["MAC", detail.device_mac],
               ["UID", detail.device_uid],
               ["IP", detail.ip_address],
+              ["devices.deviceType", enumLabel(t, roles, detail.device_role)],
+              ["devices.commMode", enumLabel(t, modes, detail.comm_mode)],
+              ["devices.firmware", detail.firmware_ver],
+              ["devices.statusLabel", enumLabel(t, statuses, detail.status)],
               [
-                "设备类型",
-                detail.device_role ? roles[detail.device_role] : null,
+                "devices.lastHeartbeat",
+                time(
+                  detail.last_heartbeat,
+                  i18n.resolvedLanguage || i18n.language,
+                ),
               ],
-              ["通信方式", detail.comm_mode],
-              ["固件版本", detail.firmware_ver],
-              ["状态", detail.status ? statuses[detail.status] : null],
-              ["最后心跳", time(detail.last_heartbeat)],
-              ["厂区 ID", detail.site_id],
-              ["区域 ID", detail.zone_id],
-              ["门点 ID", detail.door_id],
-              ["网关地址", detail.gateway_endpoint],
-              ["网关 MAC", detail.gw_device_mac],
-              ["OSDP 地址", detail.osdp_addr],
-              ["防拆策略", detail.tamper_action],
+              ["devices.siteId", detail.site_id],
+              ["devices.zoneId", detail.zone_id],
+              ["devices.doorId", detail.door_id],
+              ["devices.gatewayAddress", detail.gateway_endpoint],
+              ["devices.gatewayMac", detail.gw_device_mac],
+              ["devices.osdpAddress", detail.osdp_addr],
               [
-                "Reset 锁定",
+                "devices.tamperAction",
+                enumLabel(t, tamperActions, detail.tamper_action),
+              ],
+              [
+                "devices.resetLocked",
                 detail.reset_lock_enabled == null
                   ? null
                   : detail.reset_lock_enabled
-                    ? "是"
-                    : "否",
+                    ? t("devices.yes")
+                    : t("devices.no"),
               ],
               [
-                "证书吊销",
+                "devices.certRevoked",
                 detail.cert_revoked == null
                   ? null
                   : detail.cert_revoked
-                    ? "是"
-                    : "否",
+                    ? t("devices.yes")
+                    : t("devices.no"),
               ],
             ]}
           />
-          {writeToken && detail.device_mac && (
+          {/* {writeToken && detail.device_mac && ( */}
+          {detail.device_mac && (
             <button
               type="button"
               className="acs-btn-outline mt-4 w-full"
               onClick={() => setMaintenanceOpen(true)}
             >
-              单机离线维修 QR
+              {t("devices.maintenanceQr")}
             </button>
           )}
         </Overlay>
       )}
-      {detail && maintenanceOpen && writeToken && (
+      {/* {detail && maintenanceOpen && writeToken && ( */}
+      {detail && maintenanceOpen && (
         <QRForm
-          token={writeToken}
+          // token={writeToken}
           device={detail}
           close={() => setMaintenanceOpen(false)}
-          unauthorized={onUnauthorized}
+          // unauthorized={onUnauthorized}
+        />
+      )}
+      {unclaim && (
+        <UnclaimForm
+          device={unclaim}
+          close={() => setUnclaim(null)}
+          completed={() => {
+            setUnclaim(null);
+            setNotice("devices.unclaimSuccess");
+            setRevision((v) => v + 1);
+          }}
         />
       )}
       {claim && (
         <ClaimForm
           device={claim}
-          token={writeToken}
-          previewWrite={previewWrite}
+          // token={writeToken}
+          // previewWrite={previewWrite}
           close={() => setClaim(null)}
-          unauthorized={onUnauthorized}
+          // unauthorized={onUnauthorized}
           completed={(message) => {
             setClaim(null);
             setNotice(message);
@@ -2042,13 +2396,13 @@ export default function DevicesPage({
       )}
       {qrOpen && (
         <QRForm
-          token={writeToken}
-          previewWrite={previewWrite}
+          // token={writeToken}
+          // previewWrite={previewWrite}
           close={() => {
             setQrOpen(false);
             setRevision((v) => v + 1);
           }}
-          unauthorized={onUnauthorized}
+          // unauthorized={onUnauthorized}
         />
       )}
     </section>

@@ -5,6 +5,10 @@ export type User = components["schemas"]["UserSummary"];
 export type UserDetail = components["schemas"]["UserDetail"];
 export type CreateUserRequest = components["schemas"]["CreateUserRequest"];
 export type UpdateUserRequest = components["schemas"]["UpdateUserRequest"];
+export type CreateCredentialRequest =
+  components["schemas"]["CreateCredentialRequest"];
+export type UpdateCredentialRequest =
+  components["schemas"]["UpdateCredentialRequest"];
 export type Credential = components["schemas"]["CredentialSummary"];
 export type SecurityPolicy = components["schemas"]["SecurityPolicy"];
 export type CredentialQuery = NonNullable<
@@ -21,22 +25,24 @@ export type SyncStatus = NonNullable<
   operations["getSyncStatus"]["responses"][200]["content"]["application/json"]["data"]
 >;
 
-// 仅本地开发预览允许无 Token 调用真实接口；正式环境仍要求登录。
-export function isUserPreviewEnabled() {
-  return (
-    import.meta.env.DEV &&
-    import.meta.env.VITE_PREVIEW_DEVICES === "true" &&
-    ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)
-  );
-}
+// 【暂停登录】原本地预览开关，后续恢复正式登录时参考。
+// // 仅本地开发预览允许无 Token 调用真实接口；正式环境仍要求登录。
+// export function isUserPreviewEnabled() {
+// return (
+// import.meta.env.DEV &&
+// import.meta.env.VITE_PREVIEW_DEVICES === "true" &&
+// ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)
+// );
+// }
 
 function options(
   token: string | undefined,
   signal?: AbortSignal,
   timeout = 15000,
 ) {
-  if (!token && !isUserPreviewEnabled())
-    throw new Error("请正式登录后操作人员资料。");
+  // 【暂停登录】Go 负责接口授权，前端不再依赖 Preview。
+  // if (!token && !isUserPreviewEnabled())
+  //   throw new Error("请正式登录后操作人员资料。");
   return {
     ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
     signal: signal
@@ -111,12 +117,47 @@ export function getSyncStatus(token: string | undefined, signal?: AbortSignal) {
     apiClient.GET("/sync/status", options(token, signal)),
   );
 }
+export function triggerSync(token: string | undefined, deviceMac?: string) {
+  return callApi<unknown>(() =>
+    apiClient.POST("/sync/trigger", {
+      ...options(token),
+      body: deviceMac === undefined ? {} : { device_mac: deviceMac },
+    }),
+  );
+}
 export function getSecurityPolicy(
   token: string | undefined,
   signal?: AbortSignal,
 ) {
   return callApi<SecurityPolicy>(() =>
     apiClient.GET("/security/policy", options(token, signal)),
+  );
+}
+export function addCredential(
+  token: string | undefined,
+  userId: string,
+  body: CreateCredentialRequest,
+) {
+  return callApi<unknown>(() =>
+    apiClient.POST("/users/{user_id}/credentials", {
+      ...options(token),
+      params: { path: { user_id: userId } },
+      body,
+    }),
+  );
+}
+export function updateCredential(
+  token: string | undefined,
+  userId: string,
+  credId: number,
+  body: UpdateCredentialRequest,
+) {
+  return callApi<unknown>(() =>
+    apiClient.PUT("/users/{user_id}/credentials/{cred_id}", {
+      ...options(token),
+      params: { path: { user_id: userId, cred_id: credId } },
+      body,
+    }),
   );
 }
 export function uploadFace(

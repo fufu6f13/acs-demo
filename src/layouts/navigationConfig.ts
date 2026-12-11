@@ -1,7 +1,7 @@
 export const navigationConfig = [
   {
     id: "monitor",
-    label: "实时中控",
+    label: "navigation.monitor",
     parent: null,
     path: "/monitor",
     permissions: ["MONITOR_VIEW"],
@@ -9,7 +9,7 @@ export const navigationConfig = [
   },
   {
     id: "users",
-    label: "人员凭证",
+    label: "navigation.users",
     parent: null,
     path: "/users",
     permissions: ["USER_READ"],
@@ -17,7 +17,7 @@ export const navigationConfig = [
   },
   {
     id: "doors",
-    label: "门点设备",
+    label: "navigation.doors",
     parent: null,
     path: "/doors",
     permissions: ["DOOR_READ"],
@@ -25,7 +25,7 @@ export const navigationConfig = [
   },
   {
     id: "access-groups",
-    label: "权限组",
+    label: "navigation.access-groups",
     parent: null,
     path: "/access-groups",
     permissions: ["GROUP_READ", "SCHEDULE_READ"],
@@ -33,7 +33,7 @@ export const navigationConfig = [
   },
   {
     id: "attendance",
-    label: "智慧考勤",
+    label: "navigation.attendance",
     parent: null,
     path: "/attendance",
     permissions: ["ATTENDANCE_READ"],
@@ -41,7 +41,7 @@ export const navigationConfig = [
   },
   {
     id: "settings",
-    label: "系统设置",
+    label: "navigation.settings",
     parent: null,
     path: "/settings",
     permissions: ["SECURITY_POLICY_VIEW", "AUDIT_LOG_VIEW"],
@@ -49,7 +49,7 @@ export const navigationConfig = [
   },
   {
     id: "security",
-    label: "账号治理",
+    label: "navigation.security",
     parent: null,
     path: "/security",
     permissions: [
@@ -66,11 +66,18 @@ export type NavigationItem = (typeof navigationConfig)[number]["id"];
 
 export function canViewPage(
   item: (typeof navigationConfig)[number],
-  permissions?: readonly string[],
+  // permissions?: readonly string[], // 暂停登录后的菜单权限判断。
+  // _permissions?: readonly string[], // 暂时兼容 Navigation.tsx 中原有的调用参数。
 ) {
+  // 【暂停登录】保留原有 JWT 权限码判断，正式登录恢复后取消注释。
+  /*
   return (
     permissions !== undefined &&
     (permissions.includes("ALL_PERMISSIONS") ||
       item.permissions.some((p) => permissions.includes(p)))
   );
+  */
+
+  // 【Demo】菜单只根据 enabled 显示，不代表拥有后端 API 操作权限。
+  return item.enabled;
 }

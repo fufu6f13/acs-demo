@@ -21,6 +21,9 @@
     --color-theme-icon: #f8fafc;
     --color-sidebar: #1e293b;
     --color-sidebar-border: #334155;
+    /* 描边操作控件 */
+    /* --color-action-outline: #087caf;
+    --color-action-hover: #f0f9ff; */
     /* --color-sidebar-primary: #f8fafc;
 --color-sidebar-secondary: #e2e8f0;
 --color-sidebar-muted: #334155; */
@@ -31,11 +34,14 @@
     --color-app: #0f172a;
     --color-surface: #1e293b;
     --color-muted: #334155;
-    --color-primary: #f8fafc;
+    --color-primary: #e2e8f0;
     --color-secondary: #94a3b8;
     --color-border: #475569;
     /* --color-sidebar-border: #222222; */
     --color-danger: #ef4444;
     --shadow-card: 0 18px 45px #0f172a66;
     --background-login: url('../assets/login_bg.jpg');
+    /* 深色主题描边操作控件 */
+    /* --color-action-outline: var(--color-accent);
+    --color-action-hover: #203548; */
 }

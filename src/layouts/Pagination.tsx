@@ -1,3 +1,5 @@
+import { useTranslation } from "react-i18next";
+
 type PaginationProps = {
   page: number;
   pageSize: number;
@@ -22,6 +24,7 @@ export default function Pagination({
   onPageChange,
   onPageSizeChange,
 }: PaginationProps) {
+  const { t } = useTranslation();
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const current = Math.max(1, Math.min(page, pageCount));
   const start = total ? (current - 1) * pageSize + 1 : 0;
@@ -31,9 +34,9 @@ export default function Pagination({
     <div className="acs-pagination">
       <div className="acs-pagination-row">
         <label className="acs-page-size-label">
-          Show
+          {t("pagination.display")}
           <select
-            aria-label="每页数量"
+            aria-label={t("pagination.pageSize")}
             className="acs-control acs-page-size"
             value={pageSize}
             onChange={(e) => onPageSizeChange(Number(e.target.value))}
@@ -44,19 +47,19 @@ export default function Pagination({
               </option>
             ))}
           </select>
-          entries
+          {t("pagination.perPage")}
         </label>
         <span className="acs-page-summary">
-          Showing {start} to {end} of {total} entries
+          {t("pagination.summary", { start, end, total })}
         </span>
-        <nav className="acs-page-nav" aria-label="分页">
+        <nav className="acs-page-nav" aria-label={t("pagination.label")}>
           <button
             type="button"
             className="acs-page-btn"
             disabled={current <= 1}
             onClick={() => onPageChange(current - 1)}
           >
-            Previous
+            {t("pagination.previous")}
           </button>
           {getPages(current, pageCount).map((item) =>
             typeof item === "number" ? (
@@ -64,7 +67,7 @@ export default function Pagination({
                 key={item}
                 type="button"
                 className="acs-page-btn"
-                aria-label={`第 ${item} 页`}
+                aria-label={t("pagination.page", { page: item })}
                 aria-current={item === current ? "page" : undefined}
                 disabled={total === 0}
                 onClick={() => {
@@ -85,7 +88,7 @@ export default function Pagination({
             disabled={current >= pageCount}
             onClick={() => onPageChange(current + 1)}
           >
-            Next
+            {t("pagination.next")}
           </button>
         </nav>
       </div>
