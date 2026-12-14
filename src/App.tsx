@@ -19,7 +19,7 @@ import { useTranslation } from "react-i18next";
 import DevicesPage from "./pages/DevicesPage";
 import UsersPage from "./pages/UsersPage";
 import MonitorDashboard from "./pages/MonitorDashboard";
-import AttendancePage from "./pages/AttendancePage";
+// import AttendancePage from "./pages/AttendancePage";
 import SettingsPage from "./pages/SettingsPage";
 import AppShell from "./layouts/AppShell";
 import Navigation, { LanguageSwitcher } from "./layouts/Navigation";
@@ -67,7 +67,7 @@ const pageComponents: Partial<
   monitor: MonitorDashboard,
   doors: DevicesPage,
   users: UsersPage,
-  attendance: AttendancePage,
+  // attendance: AttendancePage,
   settings: SettingsPage,
 };
 

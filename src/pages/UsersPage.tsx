@@ -24,7 +24,8 @@ import {
   type CreateCredentialRequest,
   type UpdateCredentialRequest,
   revokeCredential,
-  getSecurityPolicy,
+  // 【暂停生物特征授权】
+  // getSecurityPolicy,
   getSyncStatus,
   triggerSync,
   type SyncStatus,
@@ -33,7 +34,8 @@ import {
   type UserQuery,
   type CreateUserRequest,
   type Credential,
-  type SecurityPolicy,
+  // 【暂停生物特征授权】
+  // type SecurityPolicy,
 } from "../api/userApi";
 
 // 【暂停登录】原页面认证参数。
@@ -263,21 +265,23 @@ function FacePicker({
   );
 }
 
-// 隐私策略未返回完整布尔值时，不允许修改授权或录入人脸。
-function isPolicyReady(policy: SecurityPolicy | null) {
-  return (
-    typeof policy?.privacy_require_consent_checkbox === "boolean" &&
-    typeof policy?.privacy_enable_opt_out === "boolean"
-  );
-}
+// 【暂停生物特征授权】
+// // 隐私策略未返回完整布尔值时，不允许修改授权或录入人脸。
+// function isPolicyReady(policy: SecurityPolicy | null) {
+// return (
+// typeof policy?.privacy_require_consent_checkbox === "boolean" &&
+// typeof policy?.privacy_enable_opt_out === "boolean"
+// );
+// }
 
 function UserForm({
   // token, // 【暂停登录】
   user,
   // canFace, // 【暂停登录】
-  policy,
-  policyError,
-  retryPolicy,
+  // 【暂停生物特征授权】
+  // policy,
+  // policyError,
+  // retryPolicy,
   close,
   completed,
   // onUnauthorized, // 【暂停登录】
@@ -285,9 +289,10 @@ function UserForm({
   // token: string | undefined; // 【暂停登录】
   user: UserDetail | null;
   // canFace: boolean; // 【暂停登录】
-  policy: SecurityPolicy | null;
-  policyError: UserMessage;
-  retryPolicy: () => void;
+  // 【暂停生物特征授权】
+  // policy: SecurityPolicy | null;
+  // policyError: UserMessage;
+  // retryPolicy: () => void;
   close: () => void;
   completed: (id: string, notice: string) => void;
   // onUnauthorized?: () => void; // 【暂停登录】
@@ -298,12 +303,13 @@ function UserForm({
   const [error, setError] = useState<UserMessage>("");
   const [conflict, setConflict] = useState(false);
   const [file, setFile] = useState<File | null>(null);
-  const [authorization, setAuthorization] = useState<"" | "agree" | "reject">(
-    user?.biometric_opt_out ? "reject" : user?.consent_signed_at ? "agree" : "",
-  );
-  const [authorizationWarning, setAuthorizationWarning] = useState(false);
-  const [authorizationDialog, setAuthorizationDialog] = useState(false);
-  const [consent, setConsent] = useState(dateInput(user?.consent_signed_at));
+  // 【暂停生物特征授权】
+  // const [authorization, setAuthorization] = useState<"" | "agree" | "reject">(
+  // user?.biometric_opt_out ? "reject" : user?.consent_signed_at ? "agree" : "",
+  // );
+  // const [authorizationWarning, setAuthorizationWarning] = useState(false);
+  // const [authorizationDialog, setAuthorizationDialog] = useState(false);
+  // const [consent, setConsent] = useState(dateInput(user?.consent_signed_at));
   // 编辑资料保存成功后，仅重试人脸上传，避免重复更新人员版本。
   const [profileSaved, setProfileSaved] = useState(false);
   const [createdId, setCreatedId] = useState("");
@@ -311,38 +317,42 @@ function UserForm({
   const [userType, setUserType] = useState<CreateUserRequest["user_type"]>(
     user?.user_type ?? "EMPLOYEE",
   );
-  const policyReady = isPolicyReady(policy);
-  const consentRequired = policy?.privacy_require_consent_checkbox === true;
+  // 【暂停生物特征授权】
+  // const policyReady = isPolicyReady(policy);
+  // const consentRequired = policy?.privacy_require_consent_checkbox === true;
+  // const faceAllowed =
+  // // canFace && // 【暂停登录】保留隐私策略校验。
+  // policyReady &&
+  // authorization !== "reject" &&
+  // (!user || typeof user.biometric_opt_out === "boolean") &&
+  // (!consentRequired || (authorization === "agree" && !!consent)) &&
+  // (!user || user.status === "ACTIVE");
+
+  // function beforePick() {
+  // if (faceAllowed) return true;
+  // if (
+  // // canFace &&
+  // policyReady &&
+  // consentRequired &&
+  // authorization !== "reject"
+  // ) {
+  // setAuthorizationWarning(true);
+  // setAuthorizationDialog(true);
+  // }
+  // return false;
+  // }
+
+  // function changeAuthorization(value: "agree" | "reject") {
+  // if (!policyReady || (value === "reject" && !policy?.privacy_enable_opt_out))
+  // return;
+  // if (value === "agree" && authorization === "reject") setConsent("");
+  // setAuthorization(value);
+  // setAuthorizationWarning(false);
+  // if (value === "reject") setFile(null);
+  // }
+  // 联调期间不依赖隐私策略接口；保留已有拒绝及人员状态限制。
   const faceAllowed =
-    // canFace && // 【暂停登录】保留隐私策略校验。
-    policyReady &&
-    authorization !== "reject" &&
-    (!user || typeof user.biometric_opt_out === "boolean") &&
-    (!consentRequired || (authorization === "agree" && !!consent)) &&
-    (!user || user.status === "ACTIVE");
-
-  function beforePick() {
-    if (faceAllowed) return true;
-    if (
-      // canFace &&
-      policyReady &&
-      consentRequired &&
-      authorization !== "reject"
-    ) {
-      setAuthorizationWarning(true);
-      setAuthorizationDialog(true);
-    }
-    return false;
-  }
-
-  function changeAuthorization(value: "agree" | "reject") {
-    if (!policyReady || (value === "reject" && !policy?.privacy_enable_opt_out))
-      return;
-    if (value === "agree" && authorization === "reject") setConsent("");
-    setAuthorization(value);
-    setAuthorizationWarning(false);
-    if (value === "reject") setFile(null);
-  }
+    !user || (user.status === "ACTIVE" && user.biometric_opt_out === false);
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (lock.current || conflict) return;
@@ -362,28 +372,30 @@ function UserForm({
       setError("users.error.invalidSubcon");
       return;
     }
-    if (
-      policyReady &&
-      authorization === "agree" &&
-      !Number.isFinite(Date.parse(consent))
-    ) {
-      setError("users.error.consentTime");
-      return;
-    }
+    // 【暂停生物特征授权】
+    // if (
+    // policyReady &&
+    // authorization === "agree" &&
+    // !Number.isFinite(Date.parse(consent))
+    // ) {
+    // setError("users.error.consentTime");
+    // return;
+    // }
     if (file && !faceAllowed) {
       setError("users.error.facePolicy");
       return;
     }
-    if (
-      !user &&
-      !createdId &&
-      policy?.privacy_require_consent_checkbox &&
-      authorization !== "reject" &&
-      authorization !== "agree"
-    ) {
-      setError("users.error.consentTime");
-      return;
-    }
+    // 【暂停生物特征授权】
+    // if (
+    // !user &&
+    // !createdId &&
+    // policy?.privacy_require_consent_checkbox &&
+    // authorization !== "reject" &&
+    // authorization !== "agree"
+    // ) {
+    // setError("users.error.consentTime");
+    // return;
+    // }
     lock.current = true;
     setBusy(true);
     setError("");
@@ -405,26 +417,27 @@ function UserForm({
             ? new Date(str("valid_until")).toISOString()
             : null,
         };
-        // 未选择授权时，新建人员仅传空签署时间，不默认记为拒绝。
-        if (!user) {
-          body.consent_signed_at = null;
-          body.biometric_opt_out = false;
-        }
-        if (authorization === "agree" && policyReady) {
-          body.consent_signed_at =
-            user?.consent_signed_at &&
-            !user.biometric_opt_out &&
-            consent === dateInput(user.consent_signed_at)
-              ? user.consent_signed_at
-              : new Date(consent).toISOString();
-          body.biometric_opt_out = false;
-        } else if (
-          authorization === "reject" &&
-          policy?.privacy_enable_opt_out
-        ) {
-          // 已有签署记录保留，不能因拒绝而清除历史签署时间。
-          body.biometric_opt_out = true;
-        }
+        // 【暂停生物特征授权】
+        // // 未选择授权时，新建人员仅传空签署时间，不默认记为拒绝。
+        // if (!user) {
+        // body.consent_signed_at = null;
+        // body.biometric_opt_out = false;
+        // }
+        // if (authorization === "agree" && policyReady) {
+        // body.consent_signed_at =
+        // user?.consent_signed_at &&
+        // !user.biometric_opt_out &&
+        // consent === dateInput(user.consent_signed_at)
+        // ? user.consent_signed_at
+        // : new Date(consent).toISOString();
+        // body.biometric_opt_out = false;
+        // } else if (
+        // authorization === "reject" &&
+        // policy?.privacy_enable_opt_out
+        // ) {
+        // // 已有签署记录保留，不能因拒绝而清除历史签署时间。
+        // body.biometric_opt_out = true;
+        // }
         if (user) {
           if (user.version == null)
             throw new LocalizedError("users.error.missingVersion");
@@ -596,6 +609,7 @@ function UserForm({
               defaultValue={dateInput(user?.valid_until)}
             />
           </label>
+          {/* 【暂停生物特征授权】
           <fieldset
             className="space-y-2"
             disabled={!policyReady || !!createdId}
@@ -678,6 +692,7 @@ function UserForm({
               )}
             </div>
           )}
+          */}
         </fieldset>
         {/* {canFace && !createdId && ( */}
         {!createdId && (
@@ -685,13 +700,16 @@ function UserForm({
             file={file}
             change={setFile}
             disabled={
-              !policyReady ||
-              authorization === "reject" ||
+              // 【暂停生物特征授权】
+              // !policyReady ||
+              // authorization === "reject" ||
+              !faceAllowed ||
               busy ||
               conflict ||
               (!!user && user.status !== "ACTIVE")
             }
-            beforePick={beforePick}
+            // 【暂停生物特征授权】
+            // beforePick={beforePick}
           />
         )}
         {error && (
@@ -729,6 +747,7 @@ function UserForm({
           <p className="text-sm text-secondary">{t("users.conflictHint")}</p>
         )}
       </form>
+      {/* 【暂停生物特征授权】
       {authorizationDialog && (
         <Overlay
           title={t("users.hint")}
@@ -747,6 +766,7 @@ function UserForm({
           </div>
         </Overlay>
       )}
+      */}
     </Overlay>
   );
 }
@@ -978,9 +998,10 @@ function UserDetails({
   user,
   // canWrite, // 【暂停登录】
   // canFace, // 【暂停登录】
-  policy,
-  policyError,
-  retryPolicy,
+  // 【暂停生物特征授权】
+  // policy,
+  // policyError,
+  // retryPolicy,
   close,
   edit,
   changed,
@@ -990,9 +1011,10 @@ function UserDetails({
   user: UserDetail;
   // canWrite: boolean; // 【暂停登录】
   // canFace: boolean; // 【暂停登录】
-  policy: SecurityPolicy | null;
-  policyError: UserMessage;
-  retryPolicy: () => void;
+  // 【暂停生物特征授权】
+  // policy: SecurityPolicy | null;
+  // policyError: UserMessage;
+  // retryPolicy: () => void;
   close: () => void;
   edit: () => void;
   changed: (notice: string, close?: boolean) => void;
@@ -1012,23 +1034,33 @@ function UserDetails({
   const [file, setFile] = useState<File | null>(null);
   const lock = useRef(false);
   const id = user.user_id!;
-  const policyReady = isPolicyReady(policy);
-  // const faceBlockedReason = !canFace
-  //   ? "没有人脸凭证写入权限。"
-  //   : user.status !== "ACTIVE"
+  // 【暂停生物特征授权】
+  // const policyReady = isPolicyReady(policy);
+  // // const faceBlockedReason = !canFace
+  // //   ? "没有人脸凭证写入权限。"
+  // //   : user.status !== "ACTIVE"
+  // const faceBlockedReason =
+  // user.status !== "ACTIVE"
+  // ? "users.faceInactive"
+  // : !policyReady
+  // ? policyError || "users.loadingPolicy"
+  // : user.biometric_opt_out === true
+  // ? "users.faceRejected"
+  // : user.biometric_opt_out !== false
+  // ? "users.faceUnknown"
+  // : policy?.privacy_require_consent_checkbox === true &&
+  // !user.consent_signed_at
+  // ? "users.faceNeedConsent"
+  // : "";
+  // 不依赖策略加载；保留人员状态和已记录的拒绝/未知状态。
   const faceBlockedReason =
     user.status !== "ACTIVE"
       ? "users.faceInactive"
-      : !policyReady
-        ? policyError || "users.loadingPolicy"
-        : user.biometric_opt_out === true
-          ? "users.faceRejected"
-          : user.biometric_opt_out !== false
-            ? "users.faceUnknown"
-            : policy?.privacy_require_consent_checkbox === true &&
-                !user.consent_signed_at
-              ? "users.faceNeedConsent"
-              : "";
+      : user.biometric_opt_out === true
+        ? "users.faceRejected"
+        : user.biometric_opt_out !== false
+          ? "users.faceUnknown"
+          : "";
   const faceAllowed = !faceBlockedReason;
   useEffect(() => {
     if (tab === "base") return;
@@ -1502,6 +1534,7 @@ function UserDetails({
             {!faceAllowed && (
               <div className="flex flex-col items-center gap-3 text-sm text-secondary">
                 <p>{renderMessage(t, faceBlockedReason)}</p>
+                {/* 【暂停生物特征授权】
                 {user.status === "ACTIVE" && !policyReady && policyError && (
                   <button
                     type="button"
@@ -1512,7 +1545,9 @@ function UserDetails({
                     {t("users.retryPolicy")}
                   </button>
                 )}
+                */}
                 {/* {canWrite && */}
+                {/* 【暂停生物特征授权】
                 {user.status === "ACTIVE" &&
                   policyReady &&
                   (user.biometric_opt_out === true ||
@@ -1526,6 +1561,7 @@ function UserDetails({
                       {t("users.editAuthorization")}
                     </button>
                   )}
+                */}
               </div>
             )}
           </div>
@@ -1966,9 +2002,10 @@ export default function UsersPage({
   onBreadcrumbChange,
 }: { onBreadcrumbChange?: (label: string) => void } = {}) {
   const { t } = useTranslation();
-  const [serverPolicy, setPolicy] = useState<SecurityPolicy | null>(null);
-  const [serverPolicyError, setPolicyError] = useState<UserMessage>("");
-  const [policyRevision, setPolicyRevision] = useState(0);
+  // 【暂停生物特征授权】
+  // const [serverPolicy, setPolicy] = useState<SecurityPolicy | null>(null);
+  // const [serverPolicyError, setPolicyError] = useState<UserMessage>("");
+  // const [policyRevision, setPolicyRevision] = useState(0);
 
   // 【暂停登录】原临时隐私策略不再使用，不能模拟授权。
   // // 临时人脸联调策略，Go 隐私策略接口实现后移除。
@@ -1980,13 +2017,14 @@ export default function UsersPage({
   // : serverPolicy;
   //
   // const policyError = previewFacePolicy ? "" : serverPolicyError;
-  const policy = serverPolicy;
-  const policyError = serverPolicyError;
-  const retryPolicy = () => {
-    setPolicy(null);
-    setPolicyError("");
-    setPolicyRevision((v) => v + 1);
-  };
+  // 【暂停生物特征授权】
+  // const policy = serverPolicy;
+  // const policyError = serverPolicyError;
+  // const retryPolicy = () => {
+  // setPolicy(null);
+  // setPolicyError("");
+  // setPolicyRevision((v) => v + 1);
+  // };
   const [listResult, setListResult] = useState<{
     key: string;
     users: User[];
@@ -2075,41 +2113,42 @@ export default function UsersPage({
   const listError = currentList?.error ?? "";
   // useEffect(() => () => request.current?.abort(), [token]);
   useEffect(() => () => request.current?.abort(), []);
-  useEffect(() => {
-    // if (!canRead || !(canWrite || canFace) || previewFacePolicy) return;
-    const c = new AbortController();
-    // getSecurityPolicy(token, c.signal)
-    getSecurityPolicy(undefined, c.signal)
-      .then((r) => {
-        if (c.signal.aborted) return;
-        if (!isPolicyReady(r))
-          throw new LocalizedError("users.error.invalidPolicy");
-        setPolicy(r);
-        setPolicyError("");
-      })
-      .catch((e) => {
-        if (c.signal.aborted) return;
-        setPolicy(null);
-        setPolicyError(
-          () => (translate: TFunction) =>
-            translate("users.error.policyUnavailable", {
-              detail: renderMessage(translate, message(e)),
-            }),
-        );
-        // unauthorized(e, onUnauthorized);
-      });
-    return () => c.abort();
-    // }, [token, canRead, canWrite, canFace, onUnauthorized, policyRevision]);
-    // }, [
-    //   token,
-    //   canRead,
-    //   canWrite,
-    //   canFace,
-    //   onUnauthorized,
-    //   policyRevision,
-    //   previewFacePolicy,
-    // ]);
-  }, [policyRevision]);
+  // 【暂停生物特征授权】
+  // useEffect(() => {
+  // // if (!canRead || !(canWrite || canFace) || previewFacePolicy) return;
+  // const c = new AbortController();
+  // // getSecurityPolicy(token, c.signal)
+  // getSecurityPolicy(undefined, c.signal)
+  // .then((r) => {
+  // if (c.signal.aborted) return;
+  // if (!isPolicyReady(r))
+  // throw new LocalizedError("users.error.invalidPolicy");
+  // setPolicy(r);
+  // setPolicyError("");
+  // })
+  // .catch((e) => {
+  // if (c.signal.aborted) return;
+  // setPolicy(null);
+  // setPolicyError(
+  // () => (translate: TFunction) =>
+  // translate("users.error.policyUnavailable", {
+  // detail: renderMessage(translate, message(e)),
+  // }),
+  // );
+  // // unauthorized(e, onUnauthorized);
+  // });
+  // return () => c.abort();
+  // // }, [token, canRead, canWrite, canFace, onUnauthorized, policyRevision]);
+  // // }, [
+  // //   token,
+  // //   canRead,
+  // //   canWrite,
+  // //   canFace,
+  // //   onUnauthorized,
+  // //   policyRevision,
+  // //   previewFacePolicy,
+  // // ]);
+  // }, [policyRevision]);
   useEffect(() => {
     // if (!canRead) return;
     const c = new AbortController();
@@ -2430,9 +2469,10 @@ export default function UsersPage({
           // token={token} // 【暂停登录】
           user={form}
           // canFace={canFace} // 【暂停登录】
-          policy={policy}
-          policyError={policyError}
-          retryPolicy={retryPolicy}
+          // 【暂停生物特征授权】
+          // policy={policy}
+          // policyError={policyError}
+          // retryPolicy={retryPolicy}
           close={() => setForm(undefined)}
           // onUnauthorized={onUnauthorized} // 【暂停登录】
           completed={(id, msg) => {
@@ -2451,9 +2491,10 @@ export default function UsersPage({
           user={detail}
           // canWrite={canWrite} // 【暂停登录】
           // canFace={canFace} // 【暂停登录】
-          policy={policy}
-          policyError={policyError}
-          retryPolicy={retryPolicy}
+          // 【暂停生物特征授权】
+          // policy={policy}
+          // policyError={policyError}
+          // retryPolicy={retryPolicy}
           close={() => setDetail(null)}
           edit={() => void openUser(detail.user_id!, true)}
           // onUnauthorized={onUnauthorized} // 【暂停登录】

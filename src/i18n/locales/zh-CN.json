@@ -381,7 +381,7 @@
         "all": "全部",
         "doorMonitoring": "门点监控",
         "liveEvents": "实时通行记录",
-        "stale": "当前为最近已知状态，实时状态尚未校准",
+        "stale": "当前门点状态可能已过期，请确认连接状态",
         "loading": "加载中...",
         "doorLoadFailed": "门点加载失败",
         "eventLoadFailed": "通行记录加载失败",

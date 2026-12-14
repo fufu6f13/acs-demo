@@ -401,8 +401,13 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
         void refresh();
         heartbeat = window.setInterval(() => {
           if (ws.readyState !== WebSocket.OPEN) return;
-          if (Date.now() - lastPong >= 90000) ws.close();
-          else ws.send(JSON.stringify({ type: "PING" }));
+
+          if (Date.now() - lastPong >= 90000) {
+            console.warn("WebSocket heartbeat timeout");
+            ws.close(4000, "PONG timeout");
+          } else {
+            ws.send(JSON.stringify({ type: "PING" }));
+          }
         }, 30000);
       };
       ws.onmessage = ({ data }) => {
@@ -433,8 +438,15 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
           setDoors((previous) => mergeDoors(previous, [door]));
         }
       };
-      ws.onclose = () => {
+      ws.onerror = (error) => {
         if (stopped) return;
+        console.error("WebSocket connection error:", error);
+      };
+      ws.onclose = (event) => {
+        if (stopped) return;
+        console.warn(
+          `WebSocket closed, code=${event.code}, reason=${event.reason}`,
+        );
         reconnect();
       };
     }
@@ -1142,7 +1154,11 @@ function EventHistory({ tabs }: { tabs: ReactNode }) {
         ))}
         <label className="acs-label min-w-0 flex-1 basis-[160px] !font-normal">
           {t("users.userId")}
-          <input className="acs-control !rounded-none" name="user_id" placeholder={t("monitor.history.userIdPlaceholder")}/>
+          <input
+            className="acs-control !rounded-none"
+            name="user_id"
+            placeholder={t("monitor.history.userIdPlaceholder")}
+          />
         </label>
         <label className="acs-label min-w-0 flex-1 basis-[160px] !font-normal">
           {t("devices.doorName")}
