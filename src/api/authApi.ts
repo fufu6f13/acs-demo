@@ -5,6 +5,8 @@ export type LoginRequest = components["schemas"]["LoginRequest"];
 export type LoginResult = components["schemas"]["LoginResult"];
 export type AdminProfile = components["schemas"]["AdminProfile"];
 export type SecurityPolicy = components["schemas"]["SecurityPolicy"];
+export type ChangePasswordRequest =
+  components["schemas"]["ChangePasswordRequest"];
 
 function authOptions(token: string) {
   return {
@@ -46,5 +48,14 @@ export function stepUpAuth(
 ) {
   return callApi<components["schemas"]["StepUpResult"]>(() =>
     apiClient.POST("/auth/step-up", { ...authOptions(token), body }),
+  );
+}
+
+export function changeAdminPassword(
+  token: string,
+  body: ChangePasswordRequest,
+) {
+  return callApi<unknown>(() =>
+    apiClient.POST("/auth/change-password", { ...authOptions(token), body }),
   );
 }

@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
-import { getErrorText } from "../api/client";
+import { ApiError, getErrorText } from "../api/client";
 import {
   useEffect,
   useLayoutEffect,
@@ -9,7 +9,6 @@ import {
   type ReactNode,
   type FormEvent,
 } from "react";
-// import { ApiError } from "../api/client"; // 【暂停登录】原会话失效判断。
 import { getDoorSummary, type DoorSummary } from "../api/shellApi";
 import { listDoors, type Door } from "../api/deviceApi";
 import {
@@ -24,13 +23,12 @@ import {
 } from "../api/monitorApi";
 import Pagination from "../layouts/Pagination";
 
-// 【暂停登录】原页面认证参数。
-// type Props = {
-//   token?: string;
-//   preview?: boolean;
-//   permissions?: string[];
-//   onUnauthorized?: () => void;
-// };
+type Props = {
+  token?: string;
+  permissions?: string[];
+  onUnauthorized?: () => void;
+  onBreadcrumbChange?: (label: string) => void;
+};
 const statuses = {
   ONLINE: "devices.status.ONLINE",
   OFFLINE: "devices.status.OFFLINE",
@@ -241,8 +239,11 @@ const pageTabs = [
 type MonitorTab = (typeof pageTabs)[number][0];
 
 export default function MonitorDashboard({
+  token,
+  permissions = [],
+  onUnauthorized,
   onBreadcrumbChange,
-}: { onBreadcrumbChange?: (label: string) => void } = {}) {
+}: Props = {}) {
   const { t } = useTranslation();
   const [tab, setTab] = useState<MonitorTab>("live");
 
@@ -263,14 +264,38 @@ export default function MonitorDashboard({
   ));
 
   return tab === "live" ? (
-    <LiveMonitor tabs={tabs} />
+    <LiveMonitor
+      tabs={tabs}
+      token={token}
+      permissions={permissions}
+      onUnauthorized={onUnauthorized}
+    />
   ) : (
-    <EventHistory tabs={tabs} />
+    <EventHistory
+      tabs={tabs}
+      token={token}
+      permissions={permissions}
+      onUnauthorized={onUnauthorized}
+    />
   );
 }
 
-function LiveMonitor({ tabs }: { tabs: ReactNode }) {
+function LiveMonitor({
+  tabs,
+  token,
+  permissions = [],
+  onUnauthorized,
+}: Props & { tabs: ReactNode }) {
   const { t, i18n } = useTranslation();
+  const has = (permission: string) =>
+    permissions.includes("ALL_PERMISSIONS") || permissions.includes(permission);
+  const canRead = Boolean(token && has("MONITOR_VIEW"));
+  const canReadEvents = Boolean(token && has("EVENT_READ"));
+  const canAction = (action: DoorAction) =>
+    canRead &&
+    has(
+      action === "REMOTE_UNLOCK" ? "DOOR_REMOTE_UNLOCK" : "DOOR_MODE_CONTROL",
+    );
   const locale = i18n.resolvedLanguage || i18n.language;
   const [doors, setDoors] = useState<DoorSummary[]>([]);
   const [events, setEvents] = useState<AccessEvent[]>([]);
@@ -291,8 +316,8 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
 
   useEffect(() => {
     // 【暂停登录】原页面读取条件及 Token。
-    // if (!canRead) return;
-    // const auth = token;
+    if (!canRead || !token) return;
+    const auth = token;
     let stopped = false;
     let socket: WebSocket | undefined;
     let retry: number | undefined;
@@ -310,14 +335,14 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
       socket?.close();
     };
     // 【暂停登录】不再触发登录会话失效；请求错误沿用下方错误展示。
-    // const unauthorized = (error: unknown) => {
-    //   if (!auth || !(error instanceof ApiError) || error.status !== 401)
-    //     return false;
-    //   stop();
-    //   setConnection("disconnected");
-    //   onUnauthorized?.();
-    //   return true;
-    // };
+    const unauthorized = (error: unknown) => {
+      if (!auth || !(error instanceof ApiError) || error.status !== 401)
+        return false;
+      stop();
+      setConnection("disconnected");
+      onUnauthorized?.();
+      return true;
+    };
     async function refresh() {
       request?.abort();
       const controller = new AbortController();
@@ -326,17 +351,20 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
       bufferedEvents = [];
       setLoading(true);
       const [doorResult, eventResult] = await Promise.allSettled([
-        // getDoorSummary(auth, controller.signal),
+        getDoorSummary(auth, controller.signal),
         // listEvents(auth, controller.signal),
-        getDoorSummary(undefined, controller.signal),
-        listEvents(undefined, controller.signal),
+        canReadEvents
+          ? listEvents(auth, controller.signal)
+          : Promise.resolve(null),
+        // getDoorSummary(undefined, controller.signal),
+        // listEvents(undefined, controller.signal),
       ]);
       if (stopped || controller.signal.aborted) return;
       // 【暂停登录】401/403 继续由原有错误展示处理。
-      // if (doorResult.status === "rejected" && unauthorized(doorResult.reason))
-      //   return;
-      // if (eventResult.status === "rejected" && unauthorized(eventResult.reason))
-      //   return;
+      if (doorResult.status === "rejected" && unauthorized(doorResult.reason))
+        return;
+      if (eventResult.status === "rejected" && unauthorized(eventResult.reason))
+        return;
       const doorUpdates = bufferedDoors ?? [];
       const eventUpdates = bufferedEvents ?? [];
       bufferedDoors = null;
@@ -354,7 +382,10 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
             : "monitor.invalidDoorSummary",
         );
       }
-      if (
+      if (!canReadEvents) {
+        setEvents([]);
+        setEventError("api.forbidden");
+      } else if (
         eventResult.status === "fulfilled" &&
         Array.isArray(eventResult.value?.items)
       ) {
@@ -386,7 +417,7 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
       let ws: WebSocket;
       try {
         // ws = connectLiveEvents(auth);
-        ws = connectLiveEvents(undefined);
+        ws = connectLiveEvents(auth, canReadEvents ? "events,doors" : "doors");
       } catch {
         reconnect();
         return;
@@ -420,7 +451,7 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
         }
         if (!message || typeof message !== "object") return;
         if (message.type === "PONG") lastPong = Date.now();
-        else if (message.type === "EVENT" && message.payload) {
+        else if (canReadEvents && message.type === "EVENT" && message.payload) {
           const event = message.payload as AccessEvent;
           if (
             !event.event_uuid ||
@@ -457,8 +488,8 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
       refreshRef.current = null;
       stop();
     };
-    // }, [token, canRead, onUnauthorized]);
-  }, []);
+  }, [token, canRead, canReadEvents, onUnauthorized]);
+  // }, []);
 
   const filtered = doors.filter(
     (door) =>
@@ -496,6 +527,8 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
     if (
       detail?.door_id == null ||
       !action ||
+      !token ||
+      !canAction(action) ||
       actionLock.current ||
       stale ||
       detail.status !== "ONLINE"
@@ -521,7 +554,7 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
     setBusy(true);
     setActionError("");
     try {
-      await doorAction(undefined, detail.door_id, {
+      await doorAction(token, detail.door_id, {
         action,
         reason,
         duration_ms: action === "REMOTE_UNLOCK" ? duration : 3000,
@@ -530,6 +563,10 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
       setAction(null);
       refreshRef.current?.();
     } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
       setActionError(e instanceof Error ? e : "monitor.actionFailed");
     } finally {
       actionLock.current = false;
@@ -551,13 +588,13 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
           >
             {t(connections[connection])}
           </span>
-          <button
+          {/* <button
             type="button"
             className="acs-refresh-btn"
             title={t("devices.refresh")}
             aria-label={t("devices.refresh")}
-            // disabled={!canRead || loading} // 【暂停登录】仅加载期间禁用。
-            disabled={loading}
+            disabled={!canRead || loading} // 【暂停登录】仅加载期间禁用。
+            // disabled={loading}
             onClick={() => refreshRef.current?.()}
           >
             <svg
@@ -572,7 +609,7 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
             >
               <path d="M20 7v5h-5M4 17v-5h5M6 7a8 8 0 0 1 13 1l1 4M18 17a8 8 0 0 1-13-1l-1-4" />
             </svg>
-          </button>
+          </button> */}
         </div>
       </div>
       {/* 【暂停登录】保留原未登录提示。
@@ -688,6 +725,7 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
                           title={t(actions[key])}
                           aria-label={t(actions[key])}
                           disabled={
+                            !canAction(key) ||
                             door.door_id == null ||
                             stale ||
                             door.status !== "ONLINE" ||
@@ -964,7 +1002,12 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
                 <button
                   type="submit"
                   className="acs-btn-primary w-full"
-                  disabled={busy || stale || detail.status !== "ONLINE"}
+                  disabled={
+                    !canAction(action) ||
+                    busy ||
+                    stale ||
+                    detail.status !== "ONLINE"
+                  }
                 >
                   {busy
                     ? t("monitor.actionSubmitting")
@@ -980,8 +1023,20 @@ function LiveMonitor({ tabs }: { tabs: ReactNode }) {
   );
 }
 
-function EventHistory({ tabs }: { tabs: ReactNode }) {
+function EventHistory({
+  tabs,
+  token,
+  permissions = [],
+  onUnauthorized,
+}: Props & { tabs: ReactNode }) {
   const { t, i18n } = useTranslation();
+  const canRead =
+    Boolean(token) &&
+    permissions.some((p) => ["ALL_PERMISSIONS", "EVENT_READ"].includes(p));
+
+  const canReadDoors =
+    Boolean(token) &&
+    permissions.some((p) => ["ALL_PERMISSIONS", "DOOR_READ"].includes(p));
   const locale = i18n.resolvedLanguage || i18n.language;
   const [query, setQuery] = useState<EventQuery>({ page: 1, page_size: 10 });
   const [revision, setRevision] = useState(0);
@@ -1006,9 +1061,10 @@ function EventHistory({ tabs }: { tabs: ReactNode }) {
   const error = current?.error ?? "";
 
   useEffect(() => {
+    if (!canRead || !token) return;
     const controller = new AbortController();
 
-    listEvents(undefined, controller.signal, query)
+    listEvents(token, controller.signal, query)
       .then((data) => {
         if (controller.signal.aborted) return;
         if (
@@ -1036,6 +1092,10 @@ function EventHistory({ tabs }: { tabs: ReactNode }) {
       })
       .catch((e: unknown) => {
         if (controller.signal.aborted) return;
+        if (e instanceof ApiError && e.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
         setResult({
           query,
           revision,
@@ -1046,12 +1106,14 @@ function EventHistory({ tabs }: { tabs: ReactNode }) {
       });
 
     return () => controller.abort();
-  }, [query, revision]);
+    // }, [query, revision]);
+  }, [query, revision, token, canRead, onUnauthorized]);
 
   // 门点筛选复用门点管理的列表接口，不依赖实时监控连接。
   useEffect(() => {
+    if (!canRead || !canReadDoors || !token) return;
     const controller = new AbortController();
-    listDoors(undefined, controller.signal)
+    listDoors(token, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
         if (!Array.isArray(data)) {
@@ -1063,10 +1125,14 @@ function EventHistory({ tabs }: { tabs: ReactNode }) {
       })
       .catch((e: unknown) => {
         if (controller.signal.aborted) return;
+        if (e instanceof ApiError && e.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
         setDoorOptionsError(e instanceof Error ? e : "devices.error.loadDoors");
       });
     return () => controller.abort();
-  }, [revision]);
+  }, [revision, token, canRead, canReadDoors, onUnauthorized]);
 
   function search(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -1103,7 +1169,18 @@ function EventHistory({ tabs }: { tabs: ReactNode }) {
     setFormError("");
     setQuery({ page: 1, page_size: pageSize });
   }
+  if (!canRead) {
+    return (
+      <section
+        aria-label={t("navigation.monitor")}
+        className="acs-panel acs-page"
+      >
+        <div className="acs-panel-header acs-panel-header-tabs">{tabs}</div>
 
+        <p className="py-5 text-secondary">{t("api.forbidden")}</p>
+      </section>
+    );
+  }
   return (
     <section
       aria-label={t("navigation.monitor")}
@@ -1165,15 +1242,17 @@ function EventHistory({ tabs }: { tabs: ReactNode }) {
           <select
             className="acs-control !rounded-none"
             name="door_id"
-            disabled={doorOptions === null}
+            disabled={!canReadDoors || doorOptions === null}
           >
             <option value="">
               {t(
-                doorOptions === null
-                  ? doorOptionsError
-                    ? "devices.error.loadDoors"
-                    : "devices.loadingDoors"
-                  : "monitor.history.allDoors",
+                !canReadDoors
+                  ? "api.forbidden"
+                  : doorOptions === null
+                    ? doorOptionsError
+                      ? "devices.error.loadDoors"
+                      : "devices.loadingDoors"
+                    : "monitor.history.allDoors",
               )}
             </option>
             {doorOptions?.map((door) => (

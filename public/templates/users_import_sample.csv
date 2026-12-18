@@ -1,0 +1,6 @@
+user_id,emp_no,name,user_type,dept_id,email,phone,shift_id,valid_until,consent_signed_at,biometric_opt_out
+IMP-0001,E90001,陳小明,EMPLOYEE,2,imp0001@example.test,0900111001,1,2028-12-31,2026-12-01,false
+IMP-0002,E90002,林小美,EMPLOYEE,3,imp0002@example.test,0900111002,1,2028-12-31,2026-12-01,false
+IMP-0003,E90003,王大名,CONTRACTOR,5,imp0003@example.test,0900111003,2,2027-06-30,2026-12-01,false
+IMP-0004,E90004,張志豪,EMPLOYEE,4,imp0004@example.test,0900111004,3,2028-12-31,2026-12-01,false
+IMP-0005,E90005,李雅婷,EMPLOYEE,7,imp0005@example.test,0900111005,1,2027-12-31,2026-12-01,false

@@ -33,14 +33,14 @@ import {
   type CreateDoorRequest,
   type UpdateDoorRequest,
 } from "../api/deviceApi";
-// import { stepUpAuth } from "../api/authApi";
+import { stepUpAuth } from "../api/authApi";
 import { ApiError, LocalizedError, getErrorText } from "../api/client";
-// type Props = {
-// token?: string;
-// preview?: boolean;
-// permissions?: string[];
-// onUnauthorized?: () => void;
-// };
+type Props = {
+  token?: string;
+  permissions?: string[];
+  onUnauthorized?: () => void;
+  onBreadcrumbChange?: (label: string) => void;
+};
 type Role = ClaimRequest["device_role"];
 type Tab = "doors" | "registered" | "pending";
 const roles: Record<Role, string> = {
@@ -272,17 +272,17 @@ function Detail({ fields }: { fields: [string, unknown][] }) {
   );
 }
 function DoorForm({
-  // token,
+  token,
   door,
   close,
   completed,
-  // unauthorized,
+  unauthorized,
 }: {
-  // token?: string;
+  token?: string;
   door: Door | null;
   close: () => void;
   completed: () => void;
-  // unauthorized?: () => void;
+  unauthorized?: () => void;
 }) {
   const { t } = useTranslation();
   const [devices, setDevices] = useState<Device[] | null>(null);
@@ -304,10 +304,10 @@ function DoorForm({
   const lock = useRef(false);
 
   useEffect(() => {
-    if (door) return;
+    if (door || !token) return;
     const controller = new AbortController();
     // listAvailableDoorDevices(token, controller.signal)
-    listAvailableDoorDevices(undefined, controller.signal)
+    listAvailableDoorDevices(token, controller.signal)
       .then((rows) => {
         if (!controller.signal.aborted) setDevices(rows);
       })
@@ -316,17 +316,16 @@ function DoorForm({
         setDeviceError(
           e instanceof Error ? e : "devices.error.availableDevices",
         );
-        // if (token && e instanceof ApiError && e.status === 401)
-        // unauthorized?.();
+        if (e instanceof ApiError && e.status === 401) unauthorized?.();
       });
     return () => controller.abort();
     // }, [door, token, unauthorized]);
-  }, [door]);
+  }, [door, token, unauthorized]);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
     // if (lock.current || !token) return;
-    if (lock.current) return;
+    if (!token || lock.current) return;
     if (!code.trim() || !name.trim())
       return setError("devices.error.requiredDoor");
     if (!door && !devices?.some((d) => d.device_mac === mac))
@@ -391,7 +390,7 @@ function DoorForm({
           version: door.version!,
         };
         // await updateDoor(token, door.door_id!, body);
-        await updateDoor(undefined, door.door_id!, body);
+        await updateDoor(token, door.door_id!, body);
       } else {
         const body: CreateDoorRequest = {
           ...fields,
@@ -399,7 +398,7 @@ function DoorForm({
           ...config,
         };
         // await createDoor(token, body);
-        await createDoor(undefined, body);
+        await createDoor(token, body);
       }
       completed();
     } catch (e) {
@@ -410,7 +409,7 @@ function DoorForm({
             ? e
             : "devices.error.saveDoor",
       );
-      // if (e instanceof ApiError && e.status === 401) unauthorized?.();
+      if (e instanceof ApiError && e.status === 401) unauthorized?.();
     } finally {
       lock.current = false;
       setBusy(false);
@@ -647,7 +646,7 @@ function DoorForm({
           <button
             className="acs-btn-primary"
             // disabled={!token || busy || (!door && (!devices?.length || !mac))}
-            disabled={busy || (!door && (!devices?.length || !mac))}
+            disabled={!token || busy || (!door && (!devices?.length || !mac))}
           >
             {busy ? t("devices.saving") : t("devices.saveDoor")}
           </button>
@@ -658,10 +657,14 @@ function DoorForm({
 }
 
 function UnclaimForm({
+  token,
+  unauthorized,
   device,
   close,
   completed,
 }: {
+  token?: string;
+  unauthorized?: () => void;
   device: Device;
   close: () => void;
   completed: () => void;
@@ -673,7 +676,7 @@ function UnclaimForm({
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (lock.current || !device.device_mac) return;
+    if (!token || lock.current || !device.device_mac) return;
     const data = new FormData(e.currentTarget);
     const reason = String(data.get("reason") ?? "").trim();
     if (!reason || reason.length > 200)
@@ -683,7 +686,7 @@ function UnclaimForm({
     setBusy(true);
     setError("");
     try {
-      const r = await unclaimDevice(undefined, device.device_mac, {
+      const r = await unclaimDevice(token, device.device_mac, {
         reason,
         purge: data.has("purge"),
         revoke_cert: data.has("revoke_cert"),
@@ -692,6 +695,7 @@ function UnclaimForm({
         throw new LocalizedError("devices.error.unclaimUnconfirmed");
       completed();
     } catch (e) {
+      if (e instanceof ApiError && e.status === 401) unauthorized?.();
       setError(e instanceof Error ? e : "devices.error.unclaimFailed");
     } finally {
       lock.current = false;
@@ -746,7 +750,7 @@ function UnclaimForm({
           </button>
           <button
             className="acs-btn-primary"
-            disabled={busy || !device.device_mac}
+            disabled={!token || busy || !device.device_mac}
           >
             {t(busy ? "devices.unclaiming" : "devices.confirmUnclaim")}
           </button>
@@ -758,18 +762,18 @@ function UnclaimForm({
 
 function ClaimForm({
   device,
-  // token,
+  token,
   // previewWrite = false,
   close,
   completed,
-  // unauthorized,
+  unauthorized,
 }: {
   device: Candidate;
-  // token?: string;
+  token?: string;
   // previewWrite?: boolean;
   close: () => void;
   completed: (message: Notice) => void;
-  // unauthorized?: () => void;
+  unauthorized?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const [pin, setPin] = useState("");
@@ -791,16 +795,17 @@ function ClaimForm({
   const lock = useRef(false);
   // const canSubmit = Boolean(token) || (previewWrite && canPreviewClaim());
   async function requestSuggestedIp() {
-    if (lock.current || networkMode !== "static") return;
+    if (!token || lock.current || networkMode !== "static") return;
     lock.current = true;
     setSuggesting(true);
     setError("");
     try {
-      const result = await suggestStaticIp(undefined);
+      const result = await suggestStaticIp(token);
       const address = result?.suggestions?.[0]?.address;
       if (!address) throw new LocalizedError("devices.error.noSuggestedIp");
       setIp(address);
     } catch (e) {
+      if (e instanceof ApiError && e.status === 401) unauthorized?.();
       setError(e instanceof Error ? e : "devices.error.suggestIpFailed");
     } finally {
       lock.current = false;
@@ -810,7 +815,7 @@ function ClaimForm({
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (
-      // !canSubmit ||
+      !token ||
       !device.device_mac ||
       device.is_reachable !== true ||
       lock.current
@@ -873,13 +878,13 @@ function ClaimForm({
     setError("");
     try {
       // const r = await claimDevice(token, device.device_mac, body, previewWrite);
-      const r = await claimDevice(undefined, device.device_mac, body);
+      const r = await claimDevice(token, device.device_mac, body);
       if (r?.claim_status !== "CLAIMED")
         throw new LocalizedError("devices.error.claimUnconfirmed");
       completed({ provisionStatus: show(r.provision_status) });
     } catch (e) {
       setError(e instanceof Error ? e : "devices.error.claimFailed");
-      // if (token && e instanceof ApiError && e.status === 401) unauthorized?.();
+      if (e instanceof ApiError && e.status === 401) unauthorized?.();
     } finally {
       lock.current = false;
       setBusy(false);
@@ -1069,7 +1074,7 @@ function ClaimForm({
           <button
             className="acs-btn-primary"
             disabled={
-              // !canSubmit ||
+              !token ||
               busy ||
               suggesting ||
               !device.device_mac ||
@@ -1084,17 +1089,17 @@ function ClaimForm({
   );
 }
 function QRForm({
-  // token,
+  token,
   // previewWrite = false,
   device,
   close,
-  // unauthorized,
+  unauthorized,
 }: {
-  // token?: string;
+  token?: string;
   // previewWrite?: boolean;
   device?: Device;
   close: () => void;
-  // unauthorized?: () => void;
+  unauthorized?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const maintenance = Boolean(device);
@@ -1102,8 +1107,8 @@ function QRForm({
   const [ttl, setTtl] = useState(30);
   const [quota, setQuota] = useState(50);
   const [zone, setZone] = useState("");
-  // const [credential, setCredential] = useState("");
-  // const [kind, setKind] = useState<"PASSWORD" | "TOTP">("PASSWORD");
+  const [credential, setCredential] = useState("");
+  const [kind, setKind] = useState<"PASSWORD" | "TOTP">("PASSWORD");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<DeviceMessage>("");
   type QRResult = Partial<BatchQR> & { device_mac?: string; scope?: string };
@@ -1118,6 +1123,12 @@ function QRForm({
   // const canGenerate = maintenance
   // ? Boolean(token && device?.device_mac)
   // : isPreviewWrite || Boolean(token && action);
+  const action = String(
+    import.meta.env.VITE_BATCH_CLAIM_STEP_UP_ACTION ?? "",
+  ).trim();
+  const canGenerate = Boolean(
+    token && (maintenance ? device?.device_mac : action && credential),
+  );
   const expiry = qr?.expires_at ? Date.parse(qr.expires_at) : 0;
   const remaining = Math.max(0, Math.ceil((expiry - now) / 1000));
   useEffect(() => {
@@ -1135,7 +1146,7 @@ function QRForm({
     // return;
     // 维修授权仍需正式登录；保留表单但不发起请求。
     // if (maintenance || lock.current) return;
-    if (lock.current) return;
+    if (!token || !canGenerate || lock.current) return;
     if (
       !Number.isInteger(ttl) ||
       ttl < 1 ||
@@ -1194,14 +1205,10 @@ function QRForm({
         if (!device?.device_mac)
           throw new LocalizedError("devices.error.missingMac");
 
-        const response = await createMaintenanceQR(
-          undefined,
-          device.device_mac,
-          {
-            scope,
-            ttl_minutes: ttl,
-          },
-        );
+        const response = await createMaintenanceQR(token, device.device_mac, {
+          scope,
+          ttl_minutes: ttl,
+        });
 
         if (
           !response ||
@@ -1212,7 +1219,18 @@ function QRForm({
 
         result = { ...response };
       } else {
-        result = await createBatchQR(undefined, undefined, {
+        // Step-up 的 401 可能表示二次验证失败，而不是登录失效。
+        const step = await stepUpAuth(token, {
+          reauth_credential: { type: kind, value: credential },
+          target_action: action,
+        }).catch((e: unknown) => {
+          setError(e instanceof Error ? e : "devices.error.stepUpRequired");
+          return null;
+        });
+        if (!step) return;
+        if (!step.step_up_token || step.authorized_action !== action)
+          throw new LocalizedError("devices.error.stepUpRequired");
+        result = await createBatchQR(token, step.step_up_token, {
           ttl_minutes: ttl,
           max_devices: quota,
           ...(zone.trim() ? { zone_label: zone.trim() } : {}),
@@ -1228,9 +1246,9 @@ function QRForm({
       setQr(result);
     } catch (e) {
       setError(e instanceof Error ? e : "devices.error.generateFailed");
-      // if (token && e instanceof ApiError && e.status === 401) unauthorized?.();
+      if (e instanceof ApiError && e.status === 401) unauthorized?.();
     } finally {
-      // setCredential("");
+      setCredential("");
       lock.current = false;
       setBusy(false);
     }
@@ -1284,7 +1302,7 @@ function QRForm({
               ],
             ]}
           />
-          <p className="text-sm text-secondary">{t("devices.qrStillValid")}</p>
+          {/* <p className="text-sm text-secondary">{t("devices.qrStillValid")}</p> */}
           {/* <button className="acs-btn-outline" onClick={close}>
             X
           </button> */}
@@ -1349,38 +1367,54 @@ function QRForm({
                     onChange={(e) => setZone(e.target.value)}
                   />
                 </label>
-                {/* {!isPreviewWrite && (
-                  <>
-                    <label className="acs-label">
-                      二次验证方式
-                      <select
-                        className="acs-control"
-                        value={kind}
-                        onChange={(e) => {
-                          setKind(e.target.value as typeof kind);
-                          setCredential("");
-                        }}
-                      >
-                        <option value="PASSWORD">管理员密码</option>
-                        <option value="TOTP">动态验证码</option>
-                      </select>
-                    </label>
-                    <label className="acs-label">
-                      验证凭证 <span className="text-danger">*</span>
-                      <input
-                        className="acs-control"
-                        type="password"
-                        autoComplete="off"
-                        required
-                        value={credential}
-                        onChange={(e) => setCredential(e.target.value)}
-                      />
-                    </label>
-                  </>
-                )} */}
+                <>
+                  <label className="acs-label">
+                    {t("devices.stepUpMethod", {
+                      defaultValue: "二次验证方式",
+                    })}
+                    <select
+                      className="acs-control"
+                      value={kind}
+                      onChange={(e) => {
+                        setKind(e.target.value as typeof kind);
+                        setCredential("");
+                      }}
+                    >
+                      <option value="PASSWORD">
+                        {t("devices.stepUpPassword", {
+                          defaultValue: "管理员密码",
+                        })}
+                      </option>
+                      <option value="TOTP">
+                        {t("devices.stepUpTotp", {
+                          defaultValue: "动态验证码",
+                        })}
+                      </option>
+                    </select>
+                  </label>
+                  <label className="acs-label">
+                    {t("devices.stepUpCredential", {
+                      defaultValue: "验证凭证",
+                    })}{" "}
+                    <span className="text-danger">*</span>
+                    <input
+                      className="acs-control"
+                      type="password"
+                      autoComplete="off"
+                      required
+                      value={credential}
+                      onChange={(e) => setCredential(e.target.value)}
+                    />
+                  </label>
+                </>
               </>
             )}
           </fieldset>
+          {!maintenance && !action && (
+            <p className="text-sm text-secondary">
+              {t("devices.error.stepUpRequired")}
+            </p>
+          )}
           {/* {isPreviewWrite && (
             <p className="text-sm text-warning">
               POC 联调模式：仅限授权测试环境，将生成真实批次认领令牌。
@@ -1408,7 +1442,7 @@ function QRForm({
             className="acs-btn-primary w-full"
             // disabled={!canGenerate || busy}
             // disabled={maintenance || busy}
-            disabled={busy}
+            disabled={!canGenerate || busy}
           >
             {/* {maintenance || isPreviewWrite
               ? busy
@@ -1441,11 +1475,32 @@ const pageTabs = [
   ["pending", "devices.tabs.pending"],
 ] as const;
 
-export default function DevicesPage({
+export default function DevicesPage(props: Props = {}) {
+  const scope = JSON.stringify([
+    props.token,
+    [...(props.permissions ?? [])].sort(),
+  ]);
+  return <DevicesPageContent key={scope} {...props} />;
+}
+
+function DevicesPageContent({
+  token,
+  permissions = [],
+  onUnauthorized,
   onBreadcrumbChange,
-}: { onBreadcrumbChange?: (label: string) => void } = {}) {
+}: Props) {
+  const writeToken =
+    token && permissions.includes("ALL_PERMISSIONS") ? token : undefined;
+  const canRead = Boolean(
+    token &&
+    (permissions.includes("ALL_PERMISSIONS") ||
+      permissions.includes("DOOR_READ")),
+  );
+  const canOpenDoorForm = Boolean(writeToken);
+  // 设备读写权限码待 Go 确认，暂仅向超级管理员开放设备页签。
   const { t, i18n } = useTranslation();
   const [tab, setTab] = useState<Tab>("doors");
+  const canReadTab = canRead && (tab === "doors" || Boolean(writeToken));
   // 复用当前页签名称，同步到公共面包屑。
   useLayoutEffect(() => {
     onBreadcrumbChange?.(t(pageTabs.find(([id]) => id === tab)![1]));
@@ -1463,7 +1518,7 @@ export default function DevicesPage({
     error?: DeviceMessage;
   } | null>(null);
   // useEffect(() => () => doorRequest.current?.abort(), [token]);
-  useEffect(() => () => doorRequest.current?.abort(), []);
+  useEffect(() => () => doorRequest.current?.abort(), [token]);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [revision, setRevision] = useState(0);
@@ -1520,7 +1575,7 @@ export default function DevicesPage({
       ? result
       : null;
   // const loading = canRead && !current;
-  const loading = !current;
+  const loading = canReadTab && !current;
   const candidates = (current?.candidates ?? []).filter(
     (d) =>
       [d.device_mac, d.device_uid, d.ip_address].some((v) =>
@@ -1551,7 +1606,7 @@ export default function DevicesPage({
   const start = (visiblePage - 1) * pageSize;
 
   useEffect(() => {
-    // if (!canRead) return;
+    if (!canReadTab || !token) return;
     const controller = new AbortController();
     let timer: number | undefined;
     const request = {
@@ -1567,7 +1622,7 @@ export default function DevicesPage({
           setDoorLoading(true);
           setDoorMessage("");
           // const rows = await listDoors(token, controller.signal);
-          const rows = await listDoors(undefined, controller.signal);
+          const rows = await listDoors(token, controller.signal);
           if (controller.signal.aborted) return;
           if (!Array.isArray(rows))
             throw new LocalizedError("devices.error.invalidDoorList");
@@ -1576,7 +1631,7 @@ export default function DevicesPage({
         }
         if (tab === "pending") {
           // const r = await listCandidates(token, controller.signal);
-          const r = await listCandidates(undefined, controller.signal);
+          const r = await listCandidates(token, controller.signal);
           if (controller.signal.aborted) return;
           if (!Array.isArray(r?.candidates))
             throw new LocalizedError("devices.error.invalidCandidates");
@@ -1591,8 +1646,7 @@ export default function DevicesPage({
           });
         } else {
           const r = await listDevices(
-            // token,
-            undefined,
+            token,
             { ...filters, page: requestPage, page_size: requestSize },
             controller.signal,
           );
@@ -1620,8 +1674,10 @@ export default function DevicesPage({
             message: e instanceof Error ? e : "devices.error.loadDevices",
           });
         }
-        // if (token && e instanceof ApiError && e.status === 401)
-        // onUnauthorized?.();
+        if (e instanceof ApiError && e.status === 401) {
+          controller.abort();
+          onUnauthorized?.();
+        }
       } finally {
         if (tab === "doors" && !controller.signal.aborted)
           setDoorLoading(false);
@@ -1636,28 +1692,34 @@ export default function DevicesPage({
       window.clearTimeout(timer);
     };
   }, [
-    // canRead,
-    // token,
+    canReadTab,
+    token,
     tab,
     revision,
     requestPage,
     requestSize,
     filters,
-    // onUnauthorized,
+    onUnauthorized,
   ]);
   function closeDoorRequest() {
     doorRequest.current?.abort();
     setDoorRequestState(null);
   }
   async function openDoorDetail(door: Door, edit = false) {
-    if (door.door_id == null) return;
+    if (
+      !canRead ||
+      !token ||
+      door.door_id == null ||
+      (edit && !canOpenDoorForm)
+    )
+      return;
     doorRequest.current?.abort();
     const controller = new AbortController();
     doorRequest.current = controller;
     setDoorRequestState({ edit });
     try {
       // const latest = await getDoor(token, door.door_id, controller.signal);
-      const latest = await getDoor(undefined, door.door_id, controller.signal);
+      const latest = await getDoor(token, door.door_id, controller.signal);
       if (controller.signal.aborted) return;
       if (!latest) throw new LocalizedError("devices.error.emptyDoor");
       if (
@@ -1677,13 +1739,12 @@ export default function DevicesPage({
         edit,
         error: e instanceof Error ? e : "devices.error.loadDoorDetail",
       });
-      // if (token && e instanceof ApiError && e.status === 401)
-      // onUnauthorized?.();
+      if (e instanceof ApiError && e.status === 401) onUnauthorized?.();
     }
   }
 
   function switchTab(next: Tab) {
-    if (next === tab) return;
+    if (next === tab || !canRead || (next !== "doors" && !writeToken)) return;
     closeDoorRequest();
     setTab(next);
     setPage(1);
@@ -1713,26 +1774,28 @@ export default function DevicesPage({
   return (
     <section aria-label={t("devices.pageLabel")} className="acs-panel acs-page">
       <div className="acs-panel-header acs-panel-header-tabs">
-        {pageTabs.map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            aria-pressed={tab === id}
-            className={`acs-tab ${tab === id ? "acs-tab-active" : ""}`}
-            onClick={() => switchTab(id)}
-          >
-            {t(label)}
-          </button>
-        ))}
+        {pageTabs
+          .filter(([id]) => id === "doors" || Boolean(writeToken))
+          .map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={tab === id}
+              className={`acs-tab ${tab === id ? "acs-tab-active" : ""}`}
+              onClick={() => switchTab(id)}
+            >
+              {t(label)}
+            </button>
+          ))}
 
-        <button
+        {/* <button
           type="button"
           className="acs-refresh-btn ml-auto self-center"
           title={t("devices.refresh")}
           aria-label={t("devices.refresh")}
           aria-busy={tab === "doors" ? doorLoading : loading}
           // disabled={!canRead || (tab === "doors" ? doorLoading : loading)}
-          disabled={tab === "doors" ? doorLoading : loading}
+          disabled={!canReadTab || (tab === "doors" ? doorLoading : loading)}
           onClick={() => {
             setRevision((v) => v + 1);
           }}
@@ -1754,7 +1817,7 @@ export default function DevicesPage({
             <path d="M6 7a8 8 0 0 1 13 1l1 4" />
             <path d="M18 17a8 8 0 0 1-13-1l-1-4" />
           </svg>
-        </button>
+        </button> */}
       </div>
       {tab === "doors" ? (
         <form
@@ -1825,6 +1888,7 @@ export default function DevicesPage({
             <button
               type="button"
               className="acs-btn-primary "
+              disabled={!canOpenDoorForm}
               onClick={() => setDoorForm(null)}
             >
               {t("devices.addDoor")}
@@ -1911,6 +1975,7 @@ export default function DevicesPage({
             <button
               type="button"
               className="acs-btn-primary"
+              disabled={!writeToken}
               onClick={() => setQrOpen(true)}
             >
               {t("devices.batchQr")}
@@ -1930,7 +1995,9 @@ export default function DevicesPage({
       {/* {!canRead ? (
         <p className="py-5 text-secondary">请登录后读取设备列表。</p>
       ) : tab === "doors" && doorLoading ? ( */}
-      {tab === "doors" && doorLoading ? (
+      {!canReadTab ? (
+        <p className="py-5 text-secondary">{t("api.forbidden")}</p>
+      ) : tab === "doors" && doorLoading ? (
         <p role="status" className="py-5 text-secondary">
           {t("devices.loadingDoors")}
         </p>
@@ -2008,6 +2075,7 @@ export default function DevicesPage({
                         <button
                           type="button"
                           className="acs-btn-outline !bg-transparent ml-2"
+                          disabled={!canOpenDoorForm}
                           onClick={() => void openDoorDetail(door, true)}
                         >
                           {t("devices.edit")}
@@ -2096,7 +2164,7 @@ export default function DevicesPage({
                             <button
                               type="button"
                               className="acs-btn-outline !bg-transparent ml-2"
-                              disabled={!d.device_mac}
+                              disabled={!writeToken || !d.device_mac}
                               onClick={() => setUnclaim(d)}
                             >
                               {t("devices.unclaim")}
@@ -2140,7 +2208,9 @@ export default function DevicesPage({
                             <button
                               className="acs-btn-outline"
                               disabled={
-                                !d.device_mac || d.is_reachable !== true
+                                !writeToken ||
+                                !d.device_mac ||
+                                d.is_reachable !== true
                               }
                               onClick={() => setClaim(d)}
                             >
@@ -2196,12 +2266,12 @@ export default function DevicesPage({
         </Overlay>
       )}
       {/* {doorForm !== undefined && canOpenDoorForm && ( */}
-      {doorForm !== undefined && (
+      {doorForm !== undefined && canOpenDoorForm && (
         <DoorForm
-          // token={writeToken}
+          token={writeToken}
           door={doorForm}
           close={() => setDoorForm(undefined)}
-          // unauthorized={onUnauthorized}
+          unauthorized={onUnauthorized}
           completed={() => {
             setDoorForm(undefined);
             setDoorDetail(null);
@@ -2210,7 +2280,7 @@ export default function DevicesPage({
           }}
         />
       )}
-      {doorDetail && (
+      {doorDetail && canRead && (
         <Overlay
           title={t("devices.doorDetail")}
           close={() => setDoorDetail(null)}
@@ -2295,7 +2365,7 @@ export default function DevicesPage({
         </Overlay>
       )}
       {/* {detail && (!maintenanceOpen || !writeToken) && ( */}
-      {detail && !maintenanceOpen && (
+      {detail && writeToken && !maintenanceOpen && (
         <Overlay
           title={t("devices.deviceDetail")}
           close={() => {
@@ -2349,7 +2419,7 @@ export default function DevicesPage({
             ]}
           />
           {/* {writeToken && detail.device_mac && ( */}
-          {detail.device_mac && (
+          {writeToken && detail.device_mac && (
             <button
               type="button"
               className="acs-btn-outline mt-4 w-full"
@@ -2361,16 +2431,18 @@ export default function DevicesPage({
         </Overlay>
       )}
       {/* {detail && maintenanceOpen && writeToken && ( */}
-      {detail && maintenanceOpen && (
+      {detail && maintenanceOpen && writeToken && (
         <QRForm
-          // token={writeToken}
+          token={writeToken}
           device={detail}
           close={() => setMaintenanceOpen(false)}
-          // unauthorized={onUnauthorized}
+          unauthorized={onUnauthorized}
         />
       )}
-      {unclaim && (
+      {unclaim && writeToken && (
         <UnclaimForm
+          token={writeToken}
+          unauthorized={onUnauthorized}
           device={unclaim}
           close={() => setUnclaim(null)}
           completed={() => {
@@ -2380,13 +2452,13 @@ export default function DevicesPage({
           }}
         />
       )}
-      {claim && (
+      {claim && writeToken && (
         <ClaimForm
           device={claim}
-          // token={writeToken}
+          token={writeToken}
           // previewWrite={previewWrite}
           close={() => setClaim(null)}
-          // unauthorized={onUnauthorized}
+          unauthorized={onUnauthorized}
           completed={(message) => {
             setClaim(null);
             setNotice(message);
@@ -2394,15 +2466,15 @@ export default function DevicesPage({
           }}
         />
       )}
-      {qrOpen && (
+      {qrOpen && writeToken && (
         <QRForm
-          // token={writeToken}
+          token={writeToken}
           // previewWrite={previewWrite}
           close={() => {
             setQrOpen(false);
             setRevision((v) => v + 1);
           }}
-          // unauthorized={onUnauthorized}
+          unauthorized={onUnauthorized}
         />
       )}
     </section>

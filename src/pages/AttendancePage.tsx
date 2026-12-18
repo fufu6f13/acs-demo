@@ -1,7 +1,8 @@
 import { useTranslation } from "react-i18next";
-import { getErrorText, LocalizedError } from "../api/client";
+import { ApiError, getErrorText, LocalizedError } from "../api/client";
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -25,6 +26,16 @@ import {
 //   permissions?: string[];
 //   onUnauthorized?: () => void;
 // };
+type Props = {
+  token?: string;
+  permissions?: string[];
+  onUnauthorized?: () => void;
+  onBreadcrumbChange?: (label: string) => void;
+};
+
+// 待 Go 确认导出接口已实现后启用。
+const exportEnabled: boolean = false;
+
 const statuses = {
   NORMAL: "attendance.status.NORMAL",
   LATE: "attendance.status.LATE",
@@ -85,12 +96,23 @@ function Overlay({
             <h2 className="acs-title">{title}</h2>
             <button
               type="button"
-              className="acs-btn-outline !bg-transparent"
+              className="acs-icon-btn acs-close-btn"
               aria-label={t("devices.close")}
               disabled={busy}
               onClick={close}
             >
-              X
+              <svg
+                viewBox="0 0 24 24"
+                width="18"
+                height="18"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                <path d="M6 6l12 12M18 6L6 18" />
+              </svg>
             </button>
           </header>
           {children}
@@ -113,9 +135,34 @@ function Overlay({
 //     (Boolean(token) &&
 //       (permissions.includes("ALL_PERMISSIONS") ||
 //         permissions.includes("ATTENDANCE_READ")));
-// 【Demo】直接初始化考勤页面，接口授权仍由 Go 负责。
-export default function AttendancePage() {
+// 恢复正式登录；身份或权限变化时重置页面状态。
+export default function AttendancePage(props: Props) {
+  const scope = JSON.stringify([
+    props.token,
+    [...(props.permissions ?? [])].sort(),
+  ]);
+  return <AttendancePageContent key={scope} {...props} />;
+}
+
+function AttendancePageContent({
+  token,
+  permissions = [],
+  onUnauthorized,
+  onBreadcrumbChange,
+}: Props) {
+  const canRead =
+    Boolean(token) &&
+    (permissions.includes("ALL_PERMISSIONS") ||
+      permissions.includes("ATTENDANCE_READ"));
+  // Demo 暂限超级管理员；正式版应按 data_scopes 判断 ALL。
+  // const canIncludeUnassigned =
+  //   canRead && permissions.includes("ALL_PERMISSIONS");
   const { t, i18n } = useTranslation();
+
+  // 与系统状态页面一致，同步公共面包屑。
+  useLayoutEffect(() => {
+    onBreadcrumbChange?.(t("attendance.title"));
+  }, [t, onBreadcrumbChange]);
   const locale = i18n.resolvedLanguage || i18n.language;
   const renderMessage = (value: string | Error) =>
     typeof value === "string"
@@ -128,6 +175,7 @@ export default function AttendancePage() {
   const [filters, setFilters] = useState<AttendanceQuery>(() => ({
     work_date: today(),
   }));
+  const [localFilters, setLocalFilters] = useState({ keyword: "", status: "" });
   const [revision, setRevision] = useState(0);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
@@ -142,49 +190,66 @@ export default function AttendancePage() {
   const [exportError, setExportError] = useState<string | Error>("");
   const exportRequest = useRef<AbortController | null>(null);
   // const listKey = JSON.stringify([token, filters, revision]);
-  const listKey = JSON.stringify([filters, revision]);
+  const listKey = JSON.stringify([token, filters, revision]);
   // const current = canRead && result?.key === listKey ? result : null;
-  const current = result?.key === listKey ? result : null;
+  const current = canRead && result?.key === listKey ? result : null;
   const rows = current?.rows ?? [];
   // const loading = canRead && current === null;
-  const loading = current === null;
+  const loading = canRead && current === null;
   const error = current?.error ?? "";
-  const visible = rows.slice((page - 1) * pageSize, page * pageSize);
+  const filteredRows = rows.filter((r) => {
+    const keyword = localFilters.keyword;
+    return (
+      (!keyword ||
+        (r.display_name ?? "").toLowerCase().includes(keyword) ||
+        (r.emp_no ?? "").toLowerCase().includes(keyword)) &&
+      (!localFilters.status || r.attendance_status === localFilters.status)
+    );
+  });
+  const visible = filteredRows.slice((page - 1) * pageSize, page * pageSize);
 
   // useEffect(() => () => exportRequest.current?.abort(), [token, canRead]);
-  useEffect(() => () => exportRequest.current?.abort(), []);
+  useEffect(() => () => exportRequest.current?.abort(), [token, canRead]);
   useEffect(() => {
-    // if (!canRead) return;
+    if (!canRead || !token) return;
     const c = new AbortController();
     // getDailyAttendance(token, filters, c.signal)
-    getDailyAttendance(undefined, filters, c.signal)
+    getDailyAttendance(token, filters, c.signal)
       .then((r) => {
         if (c.signal.aborted) return;
         if (!Array.isArray(r))
-          throw new LocalizedError(
-            "attendance.error.invalidList",
-          );
+          throw new LocalizedError("attendance.error.invalidList");
         setResult({ key: listKey, rows: r, error: "" });
         setPage(1);
       })
       .catch((e) => {
         if (c.signal.aborted) return;
         setResult({ key: listKey, rows: [], error: message(e) });
-        // if (token && e instanceof ApiError && e.status === 401)
-        //   onUnauthorized?.();
+        if (e instanceof ApiError && e.status === 401) onUnauthorized?.();
       });
     return () => c.abort();
     // }, [token, canRead, filters, listKey, onUnauthorized]);
-  }, [filters, listKey]);
+  }, [token, canRead, filters, listKey, onUnauthorized]);
 
   function query(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (!canRead) return;
     const form = new FormData(e.currentTarget);
     const dept = String(form.get("dept_id") ?? "");
+    setLocalFilters({
+      keyword: String(form.get("keyword") ?? "")
+        .trim()
+        .toLowerCase(),
+      status: String(form.get("attendance_status") ?? ""),
+    });
     setFilters({
       work_date: String(form.get("work_date")),
       ...(dept ? { dept_id: Number(dept) } : {}),
+      // ...(canIncludeUnassigned && form.get("include_unassigned") === "on"
+      //   ? { include_unassigned: true }
+      //   : {}),
     });
+    setDetail(null);
     setPage(1);
     setRevision((v) => v + 1);
   }
@@ -192,7 +257,7 @@ export default function AttendancePage() {
   async function download(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     // if (!canRead || exportRequest.current) return;
-    if (exportRequest.current) return;
+    if (!canRead || !token || !exportEnabled || exportRequest.current) return;
     const form = new FormData(e.currentTarget);
     const start_date = String(form.get("start_date"));
     const end_date = String(form.get("end_date"));
@@ -206,8 +271,7 @@ export default function AttendancePage() {
     setExportError("");
     try {
       const blob = await exportAttendance(
-        // token,
-        undefined,
+        token,
         { start_date, end_date, dept_id: filters.dept_id },
         c.signal,
       );
@@ -224,8 +288,7 @@ export default function AttendancePage() {
     } catch (e) {
       if (!c.signal.aborted) {
         setExportError(message(e));
-        // if (token && e instanceof ApiError && e.status === 401)
-        //   onUnauthorized?.();
+        if (e instanceof ApiError && e.status === 401) onUnauthorized?.();
       }
     } finally {
       exportRequest.current = null;
@@ -235,15 +298,21 @@ export default function AttendancePage() {
 
   return (
     <section aria-label={t("attendance.title")} className="acs-panel acs-page">
-      <div className="acs-panel-header">
-        <h2 className="acs-title">{t("attendance.title")}</h2>
+      <div className="acs-panel-header acs-panel-header-tabs">
         <button
+          type="button"
+          aria-pressed={true}
+          className="acs-tab acs-tab-active"
+        >
+          {t("attendance.title")}
+        </button>
+        {/* <button
           type="button"
           className="acs-refresh-btn ml-auto"
           title={t("devices.refresh")}
           aria-label={t("devices.refresh")}
           // disabled={!canRead || loading}
-          disabled={loading}
+          disabled={!canRead || loading}
           onClick={() => setRevision((v) => v + 1)}
         >
           <svg
@@ -258,13 +327,15 @@ export default function AttendancePage() {
           >
             <path d="M20 7v5h-5M4 17v-5h5M6 7a8 8 0 0 1 13 1l1 4M18 17a8 8 0 0 1-13-1l-1-4" />
           </svg>
-        </button>
+        </button> */}
       </div>
       <form
         className="acs-filter-bar"
         onSubmit={query}
         onReset={() => {
           setFilters({ work_date: today() });
+          setLocalFilters({ keyword: "", status: "" });
+          setDetail(null);
           setPage(1);
           setRevision((v) => v + 1);
         }}
@@ -286,24 +357,52 @@ export default function AttendancePage() {
           aria-label={t("users.deptId")}
           placeholder={t("users.deptId")}
         />
-        <div className="acs-filter-actions sm:col-span-2 xl:col-span-3 xl:justify-self-end whitespace-nowrap">
+        <input
+          className="acs-control"
+          name="keyword"
+          aria-label={t("attendance.searchPlaceholder")}
+          placeholder={t("attendance.searchPlaceholder")}
+        />
+        <select
+          className="acs-control"
+          name="attendance_status"
+          aria-label={t("attendance.statusLabel")}
+        >
+          <option value="">{t("devices.allStatuses")}</option>
+          {Object.entries(statuses).map(([key, label]) => (
+            <option key={key} value={key}>
+              {t(label)}
+            </option>
+          ))}
+        </select>
+        <div className="acs-filter-actions sm:col-span-2 xl:col-span-1 xl:justify-self-end whitespace-nowrap">
           {/* <button className="acs-btn-primary" disabled={!canRead}> */}
-          <button className="acs-btn-primary">{t("devices.query")}</button>
+          <button className="acs-btn-primary" disabled={!canRead}>
+            {t("devices.query")}
+          </button>
           <button type="reset" className="acs-btn-outline">
             {t("devices.reset")}
           </button>
-          <button
-            type="button"
-            className="acs-btn-outline"
-            // disabled={!canRead}
-            onClick={() => {
-              setExportError("");
-              setExportOpen(true);
-            }}
-          >
-            {t("attendance.exportReport")}
-          </button>
+          {exportEnabled && (
+            <button
+              type="button"
+              className="acs-btn-outline"
+              disabled={!canRead}
+              onClick={() => {
+                setExportError("");
+                setExportOpen(true);
+              }}
+            >
+              {t("attendance.exportReport")}
+            </button>
+          )}
         </div>
+        {/* {canIncludeUnassigned && (
+          <label className="col-span-full inline-flex items-center gap-2 whitespace-nowrap">
+            <input type="checkbox" name="include_unassigned" />
+            <span>{t("attendance.includeUnassigned")}</span>
+          </label>
+        )} */}
       </form>
       {error && (
         <p role="alert" className="acs-alert-danger">
@@ -317,7 +416,9 @@ export default function AttendancePage() {
         </p>
       ) : loading ? (
       */}
-      {loading ? (
+      {!canRead ? (
+        <p className="py-5 text-secondary">{t("api.forbidden")}</p>
+      ) : loading ? (
         <p role="status" className="py-5 text-secondary">
           {t("attendance.loading")}
         </p>
@@ -328,11 +429,14 @@ export default function AttendancePage() {
               <thead>
                 <tr>
                   {[
-                    "users.userId",
+                    "attendance.empNo",
+                    "attendance.displayName",
                     "attendance.workDate",
                     "attendance.firstIn",
                     "attendance.lastOut",
                     "attendance.duration",
+                    "attendance.lateMinutes",
+                    "attendance.earlyMinutes",
                     "attendance.statusLabel",
                     "devices.actions",
                   ].map((h) => (
@@ -344,8 +448,9 @@ export default function AttendancePage() {
               </thead>
               <tbody>
                 {visible.map((r, i) => (
-                  <tr key={`${r.user_id}-${r.work_date}-${i}`}>
-                    <td>{show(r.user_id)}</td>
+                  <tr key={`${r.user_uuid}-${r.work_date}-${i}`}>
+                    <td>{show(r.emp_no)}</td>
+                    <td>{show(r.display_name)}</td>
                     <td className="whitespace-nowrap">{show(r.work_date)}</td>
                     <td className="whitespace-nowrap">
                       {time(r.first_in_time, locale)}
@@ -354,6 +459,8 @@ export default function AttendancePage() {
                       {time(r.last_out_time, locale)}
                     </td>
                     <td>{show(r.total_duration_min)}</td>
+                    <td>{show(r.late_minutes)}</td>
+                    <td>{show(r.early_leave_minutes)}</td>
                     <td>
                       <span
                         className={`acs-status ${r.attendance_status === "NORMAL" ? "text-success" : r.attendance_status === "ABSENT" ? "text-danger" : r.attendance_status === "LATE" || r.attendance_status === "EARLY_LEAVE" ? "text-warning" : "text-secondary"}`}
@@ -375,7 +482,7 @@ export default function AttendancePage() {
               </tbody>
             </table>
           </div>
-          {!rows.length && !error && (
+          {!filteredRows.length && !error && (
             <p className="py-5 text-center text-sm text-secondary">
               {t("attendance.empty")}
             </p>
@@ -383,7 +490,7 @@ export default function AttendancePage() {
           <Pagination
             page={page}
             pageSize={pageSize}
-            total={rows.length}
+            total={filteredRows.length}
             onPageChange={setPage}
             onPageSizeChange={(size) => {
               setPageSize(size);
@@ -393,12 +500,14 @@ export default function AttendancePage() {
         </>
       )}
       {/* {canRead && detail && ( */}
-      {detail && (
+      {canRead && detail && (
         <Overlay title={t("attendance.detail")} close={() => setDetail(null)}>
           <dl className="acs-detail-grid">
             {(
               [
-                ["users.userId", detail.user_id],
+                ["attendance.userUuid", detail.user_uuid],
+                ["attendance.empNo", detail.emp_no],
+                ["attendance.displayName", detail.display_name],
                 ["attendance.workDate", detail.work_date],
                 ["attendance.firstInTime", time(detail.first_in_time, locale)],
                 ["attendance.lastOutTime", time(detail.last_out_time, locale)],
@@ -420,7 +529,7 @@ export default function AttendancePage() {
         </Overlay>
       )}
       {/* {canRead && exportOpen && ( */}
-      {exportOpen && (
+      {exportEnabled && canRead && exportOpen && (
         <Overlay
           title={t("attendance.exportReport")}
           dialog

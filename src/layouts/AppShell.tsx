@@ -161,6 +161,17 @@ export default function AppShell({
     return () => document.removeEventListener("keydown", handleSearchShortcut);
   }, []);
 
+  useEffect(() => {
+    if (!isSearchActive) return;
+    function handlePointerDown(event: PointerEvent) {
+      if (!(event.target instanceof Element)) return;
+      if (!event.target.closest('form[role="search"]'))
+        setIsSearchActive(false);
+    }
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => document.removeEventListener("pointerdown", handlePointerDown);
+  }, [isSearchActive]);
+
   async function submitSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const query = searchQuery.trim();
@@ -228,6 +239,13 @@ export default function AppShell({
       role="search"
       className="relative w-full"
       onSubmit={(event) => void submitSearch(event)}
+      onBlur={(event) => {
+        if (
+          event.relatedTarget &&
+          !event.currentTarget.contains(event.relatedTarget)
+        )
+          setIsSearchActive(false);
+      }}
     >
       <label
         className="sr-only"
@@ -250,12 +268,12 @@ export default function AppShell({
       <input
         id={mobile ? "mobile-global-search" : "desktop-global-search"}
         ref={mobile ? mobileSearchInputRef : desktopSearchInputRef}
-        type="search"
-        className="acs-control h-10 min-h-10 pl-9 pr-16"
+        type="text"
+        role="searchbox"
+        className="acs-control h-10 min-h-10 pl-9 pr-10"
         placeholder={t("shell.searchPlaceholder")}
         value={searchQuery}
         onFocus={() => setIsSearchActive(true)}
-        onBlur={() => setIsSearchActive(false)}
         onChange={(event) => {
           searchRequest.current?.abort();
           setSearchQuery(event.target.value);
@@ -264,6 +282,38 @@ export default function AppShell({
           setIsSearchActive(true);
         }}
       />
+      {searchQuery && (
+        <button
+          type="button"
+          className="acs-icon-btn acs-close-btn absolute right-2 top-1/2 -translate-y-1/2"
+          aria-label={t("shell.clearSearch")}
+          onClick={() => {
+            searchRequest.current?.abort();
+            setSearchQuery("");
+            setHits([]);
+            setSearchMessage(null);
+
+            (mobile
+              ? mobileSearchInputRef
+              : desktopSearchInputRef
+            ).current?.focus();
+
+            setIsSearchActive(true);
+          }}
+        >
+          <svg
+            viewBox="0 0 24 24"
+            className="h-4 w-4"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            aria-hidden="true"
+          >
+            <path d="m6 6 12 12M18 6 6 18" />
+          </svg>
+        </button>
+      )}
       {/* <kbd className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-secondary">
         Ctrl K
       </kbd> */}
@@ -277,19 +327,44 @@ export default function AppShell({
                   ? t("shell.pressEnter")
                   : t("shell.loginToSearch")))}
           {hits.length > 0 && (
-            <ul className="max-h-80 overflow-y-auto">
-              {hits.map((hit, i) => (
-                <li
-                  key={`${hit.kind}-${hit.id}-${i}`}
-                  className="border-b border-border py-2"
-                >
-                  <p className="text-primary">{hit.title ?? hit.id ?? "—"}</p>
-                  <p className="text-xs">
-                    {hit.kind} · {hit.subtitle ?? hit.id ?? "—"}
-                  </p>
-                </li>
-              ))}
-            </ul>
+            <>
+              <div className="flex items-center justify-between px-2 pb-2 text-xs text-secondary">
+                <span>{t("shell.searchResults")}</span>
+                <span>
+                  {t("shell.searchResultCount", { count: hits.length })}
+                </span>
+              </div>
+              <ul className="max-h-80 overflow-y-auto" tabIndex={0}>
+                {hits.map((hit, i) => (
+                  <li
+                    key={`${hit.kind}-${hit.id}-${i}`}
+                    className="flex items-center gap-3 px-2 py-2 hover:bg-muted"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="break-words text-primary]">
+                        {hit.title ?? hit.id ?? "—"}
+                      </p>
+                      <p className="break-words text-xs text-secondary">
+                        {hit.kind === "USER" && hit.id && hit.subtitle
+                          ? `${hit.id} · ${hit.subtitle}`
+                          : (hit.subtitle ?? hit.id ?? "—")}
+                      </p>
+                    </div>
+                    <span className="shrink-0 text-right text-xs text-secondary">
+                      {hit.kind
+                        ? t(`shell.searchKind.${hit.kind}`, {
+                            defaultValue: hit.kind,
+                          })
+                        : "—"}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-2 flex items-center justify-end gap-2 border-t border-border pt-2 text-xs text-secondary">
+                <kbd className="border border-border px-1">Esc</kbd>
+                <span>{t("shell.closeSearch")}</span>
+              </div>
+            </>
           )}
         </div>
       )}

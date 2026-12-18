@@ -229,6 +229,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/users/credentials/face-batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 人脸照片压缩档批量录入（每张照片以工号或 user_id 命名）
+         * @description 一次上传内含多张员工照片的 **ZIP**，服务端逐张抽取人脸特征、做 1:N 自碰撞检测并绑定 `FACE` 凭证。
+         *     原图不落库，特征加密后写入 `credentials`（与 `POST /users/{user_id}/credentials` 的 FACE 口径一致）。
+         *
+         *     **压缩档口径**：
+         *     - 只处理 `.jpg` / `.jpeg` / `.png`；目录、`__MACOSX/`、隐藏文件（`.DS_Store`、`._xxx.jpg`）
+         *       与其它扩展名**直接忽略**（不计入 `total_entries`）；
+         *     - 取**文件名去扩展名**作为匹配键（子目录里的照片按 basename 取键），按 `match_by` 解释：
+         *       `emp_no`（默认，大小写不敏感）或 `user_id`（精确匹配）；
+         *     - 压缩档内同一匹配键出现多次时只有**第一条**生效，其余记 `FAILED` / `ERR_DUPLICATE_KEY`。
+         *
+         *     **处理口径**（逐张串行、立即落库，使后一张的 1:N 比对能看到本批刚录入的特征）：
+         *     1. 匹配人员（找不到 → `ERR_USER_NOT_FOUND`）；`biometric_opt_out = true` 的人员一律拒绝（`ERR_BIOMETRIC_OPT_OUT`）；
+         *     2. 命中该人员**启用中**的 `FACE` 凭证时按 `on_conflict` 处理：`SKIP`（默认）记 `SKIPPED`；
+         *        `OVERWRITE` 原地重录（`cred_id`、有效期与状态不变）；
+         *     3. 抽 4×512D INT8 特征 → 1:N 碰撞检测（命中 `2008 ERR_BIOMETRIC_AMBIGUITY_DETECTED`）→ 加密落库；
+         *     4. 服务级故障（人脸特征服务不可用 / 落库失败）会把当前条目记 `ERR_FACE_SERVICE` 或 `ERR_INTERNAL`
+         *        并**中止余下条目**（余下记 `ERR_BATCH_ABORTED`），HTTP 仍回 `200` 并附逐条明细，避免整批逐张等超时。
+         *
+         *     **`dry_run = true`**：只解析压缩档 + 匹配人员 + 判定冲突，不调人脸服务、不落库；
+         *     通过预检的条目记 `ENROLLED`（`message` 注明为预检）。
+         *
+         *     **上限**：单次 ≤ 500 张；单张 ≤ 5 MB；压缩档体积受服务端 `api.max_body_bytes`（默认 16 MiB）约束。
+         *
+         *     **权限**：`CREDENTIAL_WRITE`（`ROLE_HR_MANAGER` 种子权限）或 `ALL_PERMISSIONS`，且必须登录。
+         */
+        post: operations["batchEnrollFaceCredentials"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/users/{user_id}/privacy-export": {
         parameters: {
             query?: never;
@@ -246,7 +289,7 @@ export interface paths {
          *     **导出范围**（`data` 结构见 `PrivacyExportPayload`）：
          *     - `user`：`users` 表的身份与联络字段（含 `consent_signed_at`、`biometric_opt_out`）；
          *     - `credentials`：凭证**类型/状态/脱敏值**；人脸仅回特征指纹（HMAC-SHA256），卡号按前 6 后 4 掩码，
-         *       `key_material_enc`、特征本体与 PIN 哈希**永不导出**；
+         *       `key_material_enc`、特征本体与 PIN 敏感材料（明文 / 密文 / 设备专属 HMAC）**永不导出**；
          *     - `events`：`from`/`to` 区间内的通行明细（`timestamp`、`door_id`、`direction`、
          *       `verify_result`、`cred_type`）；抓拍影像仅给 `snapshot_path` 引用，不内嵌二进制。
          *
@@ -1117,6 +1160,7 @@ export interface paths {
          *
          *     - `since = 0` 视为首次全量；
          *     - 差量来源为 `sync_versions`（`USER` / `CREDENTIAL` / `PRIVILEGE`），`DELETE` 亦须下发，走 `revoked`；
+         *     - PIN 凭证（`STANDALONE_PIN` / `MFA_PIN`）为预留扩展，当前版本不下发；后续启用时通过 `credentials` 对象新增可选字段与名册新版本扩展，不破坏现有字段；
          *     - `has_more = true` 表示还有后续分页，设备逐包 ACK 后**才**把 `current_version` 持久化为下次 `since`；
          *     - 设备端 `since` 超前于服务端当前版本（换机、回滚）回 409，须以 `since = 0` 重新全量。
          */
@@ -1136,7 +1180,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查询指定工作日的出勤预聚合 */
+        /**
+         * 查询指定工作日的出勤预聚合（非核心模块，默认启用）
+         * @description `system_modules.TIME_ATTENDANCE.is_enabled = 0`（模块被关闭）时回 `403` / `9010 ERR_MODULE_DISABLED`。
+         *     若客户改用既有考勤系统，可关闭本模块，改由 `GET /integration/attendance/events` 拉取原始事件自行计算。
+         */
         get: operations["getDailyAttendance"];
         put?: never;
         post?: never;
@@ -1155,7 +1203,11 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** HR 出勤补单（写入审计日志） */
+        /**
+         * HR 出勤补单（非核心模块；写入审计日志）
+         * @description `system_modules.TIME_ATTENDANCE.is_enabled = 0`（模块被关闭）时回 `403` / `9010 ERR_MODULE_DISABLED`。
+         *     改用外部考勤系统时，补单请在其系统内完成。
+         */
         post: operations["adjustAttendance"];
         delete?: never;
         options?: never;
@@ -1170,8 +1222,63 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 导出标准 Excel 考勤报表（二进制流） */
+        /**
+         * 导出标准 Excel 考勤报表（非核心模块；二进制流）
+         * @description `system_modules.TIME_ATTENDANCE.is_enabled = 0`（模块被关闭）时回 `403` / `9010 ERR_MODULE_DISABLED`。
+         *     改用外部考勤系统时，请由其产生报表，或经 `GET /integration/attendance/events` 导出原始事件。
+         */
         get: operations["exportAttendance"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/integration/attendance/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 考勤系统对账用人员名册（含工号映射，分页增量）
+         * @description 核心 ACS 只做通行；若客户改用既有考勤／HR 系统（可选集成方案，需关闭内置 `TIME_ATTENDANCE` 模块），
+         *     可经本端点与其对账取数。
+         *
+         *     * 身分一律以 `user_uuid` 为准；`emp_no` **可空**（访客、外包、纯姓名场域为 null），
+         *       第三方仅可在 `emp_no` 非空时用于辅助匹配，不得以姓名或自行拼字比对（避免同名误判）。
+         *     * 以 `updated_at` 升序 + `cursor`（上一页最后一笔的 `user_uuid`）断点续传；不传 `since_updated_at` 即全量。
+         *     * 软删除人员（`status ≠ ACTIVE`）仍会返回，供对账端同步停用。
+         *     * 需 `INTEGRATION_READ` 权限；`dept_id` 仅作分组参考，可空。
+         */
+        get: operations["listAttendanceIntegrationUsers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/integration/attendance/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 增量拉取通行事件（含工号映射，供外部考勤系统自行计算）
+         * @description * 以单调递增的 `event_id` 为游标（`since_event_id`），按 `event_id` 升序返回；`has_more=true` 时以 `next_since_event_id` 续拉。
+         *     * **只返回原始通行事件，不做任何考勤判定**：没有迟到／早退／缺勤／工时字段；去重、首末刷配对、跨日班归属一律由调用方计算。
+         *     * 识别失败（陌生人／假脸）的事件 `user_uuid` 为 null，仍会返回（供安防对账），考勤侧应忽略。
+         *     * 抓拍影像（`snapshot_path`）不通过本端点回传。
+         *     * 需 `INTEGRATION_READ` 权限。
+         */
+        get: operations["listAttendanceIntegrationEvents"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1439,7 +1546,7 @@ export interface paths {
         put: operations["updateAdminUser"];
         post?: never;
         /**
-         * 停用管理员账号（is_active = 0 并递增 session_version）
+         * 停用管理员账号(is_active = 0 并递增 session_version)
          * @description 账号不做物理删除，保留审计链；停用后既有 JWT 立即失效。
          */
         delete: operations["disableAdminUser"];
@@ -1652,7 +1759,11 @@ export interface components {
             /** @example req-9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d */
             request_id: string;
         };
-        /** @enum {string} */
+        /**
+         * @description `STANDALONE_PIN` / `MFA_PIN` 为将来「输入密码通行门禁」预留的扩展类型；
+         *     当前版本仅保留类型与存储口径，不下发端侧、不参与通行验证。
+         * @enum {string}
+         */
         CredType: "FACE" | "CARD" | "LICENSE_PLATE" | "DYNAMIC_QR" | "STANDALONE_PIN" | "MFA_PIN";
         /** @enum {string} */
         CredStatus: "ACTIVE" | "REVOKED" | "EXPIRED";
@@ -1792,7 +1903,7 @@ export interface components {
             /** Format: date-time */
             valid_end?: string | null;
         };
-        /** @description 当事人个资副本（DSAR）。**不含**生物特征本体、密钥材料、PIN 哈希与其它人员记录。 */
+        /** @description 当事人个资副本（DSAR）。**不含**生物特征本体、密钥材料、PIN 敏感材料（明文 / 密文 / 设备专属 HMAC）与其它人员记录。 */
         PrivacyExportPayload: {
             /** @example 1.0 */
             export_version?: string;
@@ -1892,8 +2003,8 @@ export interface components {
              *     CARD           → 卡号 UID，如 A1B2C301
              *     LICENSE_PLATE  → 车牌，如 ABC-1234
              *     DYNAMIC_QR     → TOTP 种子或短效 token
-             *     STANDALONE_PIN → 6 位数 PIN（服务器端 Argon2id 哈希后存储）
-             *     MFA_PIN        → 6 位数 PIN
+             *     STANDALONE_PIN → 6 位数 PIN。预留扩展（当前版本不参与端侧同步与通行验证）；服务端以 AES-256-GCM 加密后存入 `credentials.cred_value`，后续扩展打包名册 / 增量同步时在内存按需解密，并计算设备专属 `HMAC-SHA256(pin, device_key)`，明文不落盘、不下发。若启用服务器端在线校验，可另存 Argon2id 哈希，但不参与名册打包。
+             *     MFA_PIN        → 6 位数 PIN（存储与下发口径同 STANDALONE_PIN；同为预留扩展）
              */
             cred_value: string;
             /** Format: date-time */
@@ -1946,7 +2057,7 @@ export interface components {
             /** @enum {string} */
             lock_relay_owner?: "ENTRY_UNIT" | "EXIT_UNIT" | "EXTERNAL_POWER_BOX";
             /**
-             * @description 单人双因子验证模式（NONE = 单一因子放行）
+             * @description 单人双因子验证模式（NONE = 单一因子放行）；FACE_AND_PIN 为预留扩展，当前版本未启用
              * @enum {string}
              */
             mfa_mode?: "NONE" | "FACE_AND_CARD" | "FACE_AND_PIN";
@@ -2042,13 +2153,22 @@ export interface components {
             /** @example ERR_SCHEDULE_DISALLOWED */
             error_code?: string | null;
         };
+        /** @description 非核心模块 TIME_ATTENDANCE（内置考勤预聚合，默认启用、可关闭）的输出；模块关闭时无此数据 */
         AttendanceSummary: {
             /**
              * Format: date
              * @example 2026-11-04
              */
             work_date?: string;
-            user_id?: string;
+            /**
+             * Format: uuid
+             * @description 人员身分锚点；对外一律使用 user_uuid
+             */
+            user_uuid?: string;
+            /** @description 工号；无工号场域为 null */
+            emp_no?: string | null;
+            /** @description 后端组装的消歧义显示名 */
+            display_name?: string;
             /** Format: date-time */
             first_in_time?: string | null;
             /** Format: date-time */
@@ -2058,6 +2178,57 @@ export interface components {
             early_leave_minutes?: number;
             /** @enum {string} */
             attendance_status?: "NORMAL" | "LATE" | "EARLY_LEAVE" | "ABSENT" | "HOLIDAY";
+        };
+        /** @description 对外考勤／HR 系统对账用的人员最小集合（不含凭证与生物特征） */
+        IntegrationUser: {
+            /**
+             * Format: uuid
+             * @description 身分锚点；第三方须以此为主键
+             */
+            user_uuid?: string;
+            /** @description 工号；无工号场域为 null（部分唯一，有值时全局唯一） */
+            emp_no?: string | null;
+            /** @description 后端组装的消歧义显示名，UTF-8 ≤ 32 B */
+            display_name?: string;
+            user_type?: components["schemas"]["UserType"];
+            dept_id?: number | null;
+            dept_name?: string | null;
+            status?: components["schemas"]["UserStatus"];
+            /** Format: date-time */
+            valid_from?: string;
+            /**
+             * Format: date-time
+             * @description null = 长期有效
+             */
+            valid_until?: string | null;
+            /**
+             * Format: date-time
+             * @description 增量游标依据
+             */
+            updated_at?: string;
+        };
+        /** @description 对外考勤系统使用的原始通行事件；**不含任何考勤判定结果** */
+        IntegrationAccessEvent: {
+            /** @description 单调递增游标 */
+            event_id?: number;
+            event_uuid?: string;
+            /** Format: date-time */
+            timestamp?: string;
+            /**
+             * Format: uuid
+             * @description 识别失败（陌生人／假脸）时为 null
+             */
+            user_uuid?: string | null;
+            /** @description 便于第三方以工号对账；无工号场域为 null */
+            emp_no?: string | null;
+            display_name?: string | null;
+            dept_id?: number | null;
+            door_id?: number;
+            door_name?: string | null;
+            /** @enum {string} */
+            direction?: "IN" | "OUT" | "UNKNOWN";
+            verify_result?: components["schemas"]["VerifyResult"];
+            cred_type?: components["schemas"]["CredType"];
         };
         VisitorInvitation: {
             invitation_id?: string;
@@ -2414,6 +2585,57 @@ export interface components {
                 field?: string;
                 message?: string;
             }[];
+        };
+        FaceBatchEnrollResult: {
+            dry_run?: boolean;
+            /** @enum {string} */
+            match_by?: "emp_no" | "user_id";
+            /** @enum {string} */
+            on_conflict?: "SKIP" | "OVERWRITE";
+            /** @description 本次处理的照片数（不含被忽略的目录 / 隐藏文件 / 非图片条目） */
+            total_entries?: number;
+            /** @description 已录入（`dry_run = true` 时为「预检通过」）的张数 */
+            enrolled?: number;
+            /** @description 因该人员已有启用中 FACE 凭证且 `on_conflict = SKIP` 而跳过的张数 */
+            skipped?: number;
+            /** @description 逐条失败的张数（失败原因见 `results` 数组中对应条目的 `error_code`） */
+            failed?: number;
+            results?: components["schemas"]["FaceBatchEnrollItem"][];
+        };
+        FaceBatchEnrollItem: {
+            /**
+             * @description 压缩档内的条目路径
+             * @example photos/E20007.jpg
+             */
+            file: string;
+            /**
+             * @description 文件名去扩展名（按 `match_by` 解释）
+             * @example E20007
+             */
+            match_key: string;
+            /**
+             * @description 匹配到的人员 `user_id`；未匹配到为空字符串
+             * @example EMP-10023
+             */
+            user_id: string;
+            /** @enum {string} */
+            status: "ENROLLED" | "SKIPPED" | "FAILED";
+            /**
+             * @description 仅 `status = FAILED` 时返回（其余情形该字段不出现）。取值：
+             *     `ERR_KEY_MISSING`（文件名去扩展名后为空）、`ERR_DUPLICATE_KEY`（同批内匹配键重复，仅首条生效）、
+             *     `ERR_IMAGE_TOO_LARGE`、`ERR_ENTRY_UNREADABLE`（条目读取失败 / 内容为空）、
+             *     `ERR_USER_NOT_FOUND`、`ERR_BIOMETRIC_OPT_OUT`、
+             *     `ERR_NO_FACE`、`ERR_MULTI_FACES`、`ERR_IMAGE_UNREADABLE`、
+             *     `ERR_BIOMETRIC_AMBIGUITY_DETECTED`（1:N 相似度超阈值，对应 `2008`）、`ERR_CREDENTIAL_CONFLICT`、
+             *     `ERR_FACE_SERVICE` / `ERR_INTERNAL`（服务级故障，并中止余下条目）、
+             *     `ERR_BATCH_ABORTED`（因前序条目服务级故障未处理）
+             */
+            error_code?: string;
+            /**
+             * @description 人类可读说明（非 FAILED 时可能省略）
+             * @example 该人员已有启用中的人脸凭证（cred_id=468，on_conflict=SKIP）
+             */
+            message?: string;
         };
         DeviceSummary: {
             /** @example 0080E1020304 */
@@ -2906,7 +3128,7 @@ export interface components {
              */
             lock_relay_owner: "ENTRY_UNIT" | "EXIT_UNIT" | "EXTERNAL_POWER_BOX";
             /**
-             * @description 单人双因子验证模式；MVP 默认 NONE，仅高安全门点开启
+             * @description 单人双因子验证模式；MVP 默认 NONE，仅高安全门点开启；FACE_AND_PIN 为预留扩展，当前版本未启用
              * @default NONE
              * @enum {string}
              */
@@ -3192,6 +3414,15 @@ export interface components {
         };
         /** @description 权限不足 (9004) */
         Err403: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ApiResponse"];
+            };
+        };
+        /** @description 模块已关闭 (9010 ERR_MODULE_DISABLED)；亦可能为权限不足 (9004) */
+        ErrModuleDisabled: {
             headers: {
                 [name: string]: unknown;
             };
@@ -3661,6 +3892,75 @@ export interface operations {
         responses: {
             200: components["responses"]["OkEmpty"];
             404: components["responses"]["Err404"];
+        };
+    };
+    batchEnrollFaceCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /**
+                     * Format: binary
+                     * @description ZIP 压缩档，内含以工号（或 user_id）命名的 JPG / PNG 照片
+                     */
+                    file: string;
+                    /**
+                     * @description 匹配键口径；压缩档内文件名去扩展名即匹配键
+                     * @default emp_no
+                     * @enum {string}
+                     */
+                    match_by?: "emp_no" | "user_id";
+                    /**
+                     * @description 该人员已有启用中的 FACE 凭证时：跳过或原地重录
+                     * @default SKIP
+                     * @enum {string}
+                     */
+                    on_conflict?: "SKIP" | "OVERWRITE";
+                    /**
+                     * @description `true` 只预检，不调人脸服务、不落库
+                     * @default false
+                     */
+                    dry_run?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description 成功（含逐张结果；逐条失败不影响其余条目） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"] & {
+                        data?: components["schemas"]["FaceBatchEnrollResult"];
+                    };
+                };
+            };
+            /** @description 入参非法 / 缺 file / 非 ZIP / 压缩档内没有照片 / 超过 500 张 / 体积超限 (9001) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            401: components["responses"]["Err401"];
+            403: components["responses"]["Err403"];
+            /** @description 人脸特征服务未配置或敏感字段密钥不可用 (9008)；整批不开始 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
         };
     };
     exportUserPrivacyData: {
@@ -5218,7 +5518,10 @@ export interface operations {
             query: {
                 /** @example 2026-11-04 */
                 work_date: string;
+                /** @description 仅匹配显式归属该部门的人员；`users.dept_id IS NULL` 者需省略本参数（或使用 include_unassigned=true）才会出现 */
                 dept_id?: number;
+                /** @description 为 true 时额外包含 dept_id 为 null 的人员（仅 ALL 范围管理员有效） */
+                include_unassigned?: boolean;
             };
             header?: never;
             path?: never;
@@ -5237,6 +5540,7 @@ export interface operations {
                     };
                 };
             };
+            403: components["responses"]["ErrModuleDisabled"];
         };
     };
     adjustAttendance: {
@@ -5249,7 +5553,11 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    user_id: string;
+                    /**
+                     * Format: uuid
+                     * @description 人员身分锚点；对外一律使用 user_uuid
+                     */
+                    user_uuid: string;
                     /** Format: date */
                     work_date: string;
                     /** @enum {string} */
@@ -5262,6 +5570,7 @@ export interface operations {
         responses: {
             200: components["responses"]["OkEmpty"];
             400: components["responses"]["Err400"];
+            403: components["responses"]["ErrModuleDisabled"];
         };
     };
     exportAttendance: {
@@ -5271,7 +5580,10 @@ export interface operations {
                 start_date: string;
                 /** @example 2026-10-31 */
                 end_date: string;
+                /** @description 仅匹配显式归属该部门的人员；`users.dept_id IS NULL` 者需省略本参数（或使用 include_unassigned=true）才会出现 */
                 dept_id?: number;
+                /** @description 为 true 时额外包含 dept_id 为 null 的人员（仅 ALL 范围管理员有效） */
+                include_unassigned?: boolean;
             };
             header?: never;
             path?: never;
@@ -5286,6 +5598,72 @@ export interface operations {
                 };
                 content: {
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": string;
+                };
+            };
+            403: components["responses"]["ErrModuleDisabled"];
+        };
+    };
+    listAttendanceIntegrationUsers: {
+        parameters: {
+            query?: {
+                /** @description 仅返回该时间之后异动的人员；UTC ISO 8601 */
+                since_updated_at?: string;
+                /** @description 上一页最后一笔的 user_uuid；不传表示从头开始 */
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"] & {
+                        data?: {
+                            items?: components["schemas"]["IntegrationUser"][];
+                            /** @description 为 null 表示已到最后一页 */
+                            next_cursor?: string | null;
+                        };
+                    };
+                };
+            };
+            403: components["responses"]["Err403"];
+        };
+    };
+    listAttendanceIntegrationEvents: {
+        parameters: {
+            query?: {
+                since_event_id?: number;
+                limit?: number;
+                /** @description 可选；与 since_event_id 同时给出时取交集 */
+                start_time?: string;
+                end_time?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"] & {
+                        data?: {
+                            items?: components["schemas"]["IntegrationAccessEvent"][];
+                            next_since_event_id?: number;
+                            has_more?: boolean;
+                        };
+                    };
                 };
             };
             403: components["responses"]["Err403"];

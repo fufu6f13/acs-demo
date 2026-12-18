@@ -26,11 +26,12 @@ type NavigationProps = {
   // busy?: boolean; // 暂时兼容上一步 App.tsx。
   connected?: boolean | null;
   // permissions?: string[]; // 【暂停登录】菜单不依赖 JWT 权限。
-  permissions?: string[]; // 暂时兼容上一步 App.tsx。
+  permissions?: string[]; // 当前管理员权限码。。
   onToggleCollapsed?: () => void;
   onNavigate?: () => void;
   onToggleTheme: () => void;
   onLogout: () => void; // 【暂停登录】退出登录回调。
+  onChangePassword: () => void;
   // onLogout?: () => void; // 暂时兼容上一步 App.tsx。
 };
 
@@ -212,16 +213,17 @@ export function LanguageSwitcher({
 }
 
 export default function Navigation({
-  displayName, // 【暂停登录】不再读取管理员名称。
+  displayName,
   theme,
   collapsed = false,
   busy = false,
   connected = null,
-  // permissions,
+  permissions = [],
   onToggleCollapsed,
   onNavigate,
   onToggleTheme,
   onLogout,
+  onChangePassword,
 }: NavigationProps) {
   const { t } = useTranslation();
 
@@ -260,8 +262,8 @@ export default function Navigation({
         className="flex-1 space-y-1 py-4"
       >
         {navigationConfig
-          // .filter((item) => canViewPage(item, permissions)) // 【暂停登录】原有权限过滤。
-          .filter((item) => canViewPage(item)) // 复用已调整的菜单判断。
+          .filter((item) => canViewPage(item, permissions)) // 【暂停登录】原有权限过滤。
+          // .filter((item) => canViewPage(item)) // 复用已调整的菜单判断。
           // .filter((item) => item.enabled) // canViewPage 已检查 enabled，无需重复过滤。
           .map(({ id, label, path }) => (
             <NavLink
@@ -289,11 +291,31 @@ export default function Navigation({
 
       <div className="space-y-3 border-t border-border pt-4">
         {/* 【暂停登录】保留管理员名称 UI，暂不渲染。 */}
-        {!collapsed && (
-          <div className="min-w-0">
-            <p className="truncate text-sm font-semibold">{displayName}</p>
-          </div>
-        )}
+        <div
+          className={`flex min-w-0 items-center ${
+            collapsed ? "justify-center" : "justify-between gap-2"
+          }`}
+        >
+          {!collapsed && (
+            <p className="min-w-0 truncate text-sm font-semibold">
+              {displayName}
+            </p>
+          )}
+
+          <button
+            type="button"
+            className="acs-icon-btn"
+            aria-label={t("changePassword.title")}
+            title={t("changePassword.title")}
+            disabled={busy}
+            onClick={onChangePassword}
+          >
+            <NavigationIcon>
+              <circle cx="8" cy="15" r="4" />
+              <path d="m11 12 9-9m-4 4 3 3m-6 0 3 3" />
+            </NavigationIcon>
+          </button>
+        </div>
 
         <div className="acs-nav-actions" data-collapsed={collapsed}>
           <button

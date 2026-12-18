@@ -463,3 +463,37 @@
     transform: translateY(2px);
   }
 }
+
+/* 人员批次导入：仅影响新增区域。 */
+.acs-import-results {
+  @apply max-h-72 overflow-auto border border-border;
+}
+
+.acs-import-results th {
+  @apply sticky top-0 bg-surface;
+}
+
+.acs-import-results td {
+  @apply break-words;
+}
+
+.acs-drawer textarea.acs-control {
+  @apply h-auto min-h-[80px] resize-y;
+}
+
+
+@screen xl {
+  .acs-users-filter-bar {
+    grid-template-columns:
+      repeat(4, minmax(0, 1fr)) max-content;
+  }
+
+  .acs-users-filter-bar .acs-control {
+    @apply w-full min-w-0;
+  }
+
+  .acs-users-filter-bar .acs-filter-actions {
+    @apply flex-nowrap;
+  }
+}
+

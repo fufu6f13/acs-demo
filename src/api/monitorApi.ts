@@ -42,14 +42,17 @@ export async function listEvents(
   );
 }
 
-export function connectLiveEvents(token: string | undefined) {
+export function connectLiveEvents(
+  token: string | undefined,
+  topics = "events,doors",
+) {
   // 【暂停登录】由 Go 后端校验 WebSocket 握手。
   // if (!token && !isMonitorPreviewEnabled())
   //   throw new Error("请正式登录后连接实时中控。");
   const url = new URL("/api/v1/ws/live-events", window.location.origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   if (token) url.searchParams.set("token", token);
-  url.searchParams.set("topics", "events,doors");
+  url.searchParams.set("topics", topics);
   return new WebSocket(url, "ms5t18.v1");
 }
 

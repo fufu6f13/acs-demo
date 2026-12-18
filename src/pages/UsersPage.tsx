@@ -8,6 +8,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
+import { stepUpAuth } from "../api/authApi";
 import Pagination from "../layouts/Pagination";
 import { ApiError, LocalizedError, getErrorText } from "../api/client";
 import {
@@ -19,6 +20,12 @@ import {
   disableUser,
   listCredentials,
   uploadFace,
+  importUsers,
+  uploadFaceBatch,
+  resetUserApb,
+  exportUserPrivacy,
+  type ImportResult,
+  type FaceBatchEnrollResult,
   addCredential,
   updateCredential,
   type CreateCredentialRequest,
@@ -39,12 +46,13 @@ import {
 } from "../api/userApi";
 
 // 【暂停登录】原页面认证参数。
-// type Props = {
-// token?: string;
-// preview?: boolean;
-// permissions?: string[];
-// onUnauthorized?: () => void;
-// };
+type Props = {
+  token?: string;
+  // preview?: boolean;
+  permissions?: string[];
+  onUnauthorized?: () => void;
+  onBreadcrumbChange?: (label: string) => void;
+};
 const types = {
   EMPLOYEE: "users.type.EMPLOYEE",
   CONTRACTOR: "users.type.CONTRACTOR",
@@ -92,9 +100,9 @@ function faceError(t: TFunction, e: unknown): string {
 }
 
 // 【暂停登录】原会话失效回调。
-// const unauthorized = (e: unknown, cb?: () => void) => {
-// if (e instanceof ApiError && e.status === 401) cb?.();
-// };
+const unauthorized = (e: unknown, cb?: () => void) => {
+  if (e instanceof ApiError && e.status === 401) cb?.();
+};
 const dateInput = (v?: string | null) => {
   if (!v || !Number.isFinite(Date.parse(v))) return "";
   const d = new Date(v);
@@ -274,28 +282,391 @@ function FacePicker({
 // );
 // }
 
+function BatchImportDrawer({
+  token,
+  mode,
+  close,
+  completed,
+  onUnauthorized,
+}: {
+  token?: string;
+  mode: "csv" | "zip";
+  close: () => void;
+  completed: () => void;
+  onUnauthorized?: () => void;
+}) {
+  const { t } = useTranslation();
+  const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<UserMessage>("");
+  const [result, setResult] = useState<
+    ImportResult | FaceBatchEnrollResult | null
+  >(null);
+  const [match, setMatch] = useState<"emp_no" | "user_id">("emp_no");
+  const [policy, setPolicy] = useState("");
+  const lock = useRef(false);
+  const face = mode === "zip";
+  const users = face ? null : (result as ImportResult | null);
+  const photos = face ? (result as FaceBatchEnrollResult | null) : null;
+  const preview = result?.dry_run === true;
+  const finished = result?.dry_run === false;
+  // CSV 合约没有结构化冲突码：不根据 message 猜测冲突类型。
+  const conflict = face
+    ? (photos?.skipped ?? 0) > 0
+    : (users?.skipped ?? 0) > 0;
+  const blocked =
+    preview && ((result?.failed ?? 0) > 0 || !!users?.errors?.length);
+  function reset() {
+    setResult(null);
+    setPolicy("");
+    setError("");
+  }
+
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+
+    if (
+      !token ||
+      !file ||
+      lock.current ||
+      finished ||
+      blocked ||
+      (preview && conflict && !policy)
+    )
+      return;
+
+    lock.current = true;
+    setBusy(true);
+    setError("");
+
+    try {
+      // 第一次提交：自动预检。
+      if (!preview) {
+        const next = face
+          ? await uploadFaceBatch(token, file, {
+              dry_run: true,
+              match_by: match,
+              on_conflict: "SKIP",
+            })
+          : await importUsers(token, file, {
+              dry_run: true,
+              on_conflict: "SKIP",
+            });
+
+        if (!next || next.dry_run !== true) {
+          throw new LocalizedError("api.invalidResponse");
+        }
+
+        // 存在冲突或错误时，显示预检结果，
+        // 等待用户处理，不继续正式导入。
+        if (
+          (next.failed ?? 0) > 0 ||
+          (next.skipped ?? 0) > 0 ||
+          ("errors" in next && !!next.errors?.length)
+        ) {
+          setResult(next);
+          return;
+        }
+      }
+
+      // 无冲突时自动执行；
+      // 存在冲突时，由用户选择处理方式后执行。
+      const next = face
+        ? await uploadFaceBatch(token, file, {
+            dry_run: false,
+            match_by: match,
+            on_conflict: policy === "OVERWRITE" ? "OVERWRITE" : "SKIP",
+          })
+        : await importUsers(token, file, {
+            dry_run: false,
+            on_conflict:
+              policy === "UPDATE"
+                ? "UPDATE"
+                : policy === "SKIP"
+                  ? "SKIP"
+                  : "ABORT",
+          });
+
+      if (!next || next.dry_run !== false) {
+        throw new LocalizedError("api.invalidResponse");
+      }
+
+      setResult(next);
+      completed();
+    } catch (e) {
+      unauthorized(e, onUnauthorized);
+      setError(message(e));
+      resetAfterFailure();
+    } finally {
+      lock.current = false;
+      setBusy(false);
+    }
+  }
+
+  function resetAfterFailure() {
+    setResult(null);
+    setPolicy("");
+  }
+  return (
+    <Overlay
+      title={t(face ? "users.batch.faceTitle" : "users.batch.userTitle")}
+      close={close}
+      busy={busy}
+    >
+      <form className="acs-form" onSubmit={submit}>
+        {!result ? (
+          <>
+            {!face && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm text-secondary">
+                  {t("users.batch.userLimit")}
+                </span>
+                <a
+                  className="acs-btn-outline"
+                  href={`${import.meta.env.BASE_URL}templates/users_import_sample.csv`}
+                  download
+                >
+                  {t("users.batch.downloadTemplate")}
+                </a>
+              </div>
+            )}
+            <label className="acs-label">
+              {t("users.batch.file")} <span className="text-danger">*</span>
+              <input
+                className="acs-control"
+                type="file"
+                accept={face ? ".zip" : ".csv,.xlsx"}
+                disabled={busy}
+                onChange={(e) => {
+                  const next = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!next) return;
+                  reset();
+                  if (
+                    !next.size ||
+                    !(face ? /\.zip$/i : /\.(csv|xlsx)$/i).test(next.name)
+                  ) {
+                    setFile(null);
+                    setError("users.batch.invalidFile");
+                    return;
+                  }
+                  setFile(next);
+                }}
+              />
+            </label>
+            {file && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="break-all text-sm">{file.name}</span>
+                <button
+                  type="button"
+                  className="acs-btn-outline"
+                  disabled={busy}
+                  onClick={() => {
+                    setFile(null);
+                    reset();
+                  }}
+                >
+                  {t("users.batch.removeFile")}
+                </button>
+              </div>
+            )}
+            {face && (
+              <label className="acs-label">
+                {t("users.batch.matchBy")}
+                <select
+                  className="acs-control"
+                  disabled={busy}
+                  value={match}
+                  onChange={(e) =>
+                    setMatch(
+                      e.target.value === "user_id" ? "user_id" : "emp_no",
+                    )
+                  }
+                >
+                  <option value="emp_no">{t("users.employeeNo")}</option>
+                  <option value="user_id">{t("users.userId")}</option>
+                </select>
+              </label>
+            )}
+            <p className="text-sm text-secondary">
+              {t(face ? "users.batch.faceLimit" : "users.batch.previewHint")}
+            </p>
+          </>
+        ) : (
+          <>
+            <p className="break-all text-sm">{file?.name}</p>
+            <p className="text-sm">
+              {t(
+                preview
+                  ? "users.batch.previewResult"
+                  : "users.batch.importResult",
+              )}
+            </p>
+            {users && (
+              <Detail
+                fields={[
+                  ["users.batch.total", users.total_rows],
+                  ["users.batch.created", users.created],
+                  ["users.batch.updated", users.updated],
+                  ["users.batch.skipped", users.skipped],
+                  ["users.batch.failed", users.failed],
+                ]}
+              />
+            )}
+            {photos && (
+              <Detail
+                fields={[
+                  ["users.batch.total", photos.total_entries],
+                  [
+                    preview ? "users.batch.passed" : "users.batch.enrolled",
+                    photos.enrolled,
+                  ],
+                  ["users.batch.skipped", photos.skipped],
+                  ["users.batch.failed", photos.failed],
+                ]}
+              />
+            )}
+            {!!users?.errors?.length && (
+              <div className="acs-import-results">
+                <table className="acs-data-table">
+                  <thead>
+                    <tr>
+                      <th>{t("users.batch.row")}</th>
+                      <th>{t("users.batch.field")}</th>
+                      <th>{t("users.batch.message")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {users.errors.map((v, i) => (
+                      <tr key={i}>
+                        <td>{show(v.row)}</td>
+                        <td>{show(v.field)}</td>
+                        <td>{show(v.message)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {!!photos?.results?.length && (
+              <div className="acs-import-results">
+                <table className="acs-data-table">
+                  <thead>
+                    <tr>
+                      <th>{t("users.batch.file")}</th>
+                      <th>{t("users.userId")}</th>
+                      <th>{t("devices.statusLabel")}</th>
+                      <th>{t("users.batch.message")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {photos.results.map((v, i) => (
+                      <tr key={i}>
+                        <td>{v.file}</td>
+                        <td>{show(v.user_id)}</td>
+                        <td>
+                          {t(
+                            `users.batch.status.${preview && v.status === "ENROLLED" ? "PASSED" : v.status}`,
+                          )}
+                        </td>
+                        <td>{show(v.message ?? v.error_code)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {blocked && (
+              <p className="acs-alert-danger">{t("users.batch.fixErrors")}</p>
+            )}
+            {preview && conflict && !blocked && (
+              <label className="acs-label">
+                {t("users.batch.selectConflictPolicy")}
+                <select
+                  className="acs-control"
+                  value={policy}
+                  disabled={busy}
+                  onChange={(e) => setPolicy(e.target.value)}
+                >
+                  <option value="" disabled>
+                    {t("users.batch.selectConflictPolicy")}
+                  </option>
+                  <option value="SKIP">{t("users.batch.skip")}</option>
+                  <option value={face ? "OVERWRITE" : "UPDATE"}>
+                    {t(face ? "users.batch.overwrite" : "users.batch.update")}
+                  </option>
+                </select>
+              </label>
+            )}
+          </>
+        )}
+        {error && (
+          <p role="alert" className="acs-alert-danger">
+            {renderMessage(t, error)}
+          </p>
+        )}
+        <div className="flex justify-end gap-2">
+          <button
+            type="button"
+            className="acs-btn-outline"
+            disabled={busy}
+            onClick={() => {
+              if (result) {
+                reset();
+                if (finished) setFile(null);
+              } else close();
+            }}
+          >
+            {t(
+              result
+                ? finished
+                  ? "users.batch.reimport"
+                  : "users.batch.back"
+                : "devices.cancel",
+            )}
+          </button>
+          {finished ? (
+            <button type="button" className="acs-btn-primary" onClick={close}>
+              {t("users.batch.completed")}
+            </button>
+          ) : (
+            <button
+              className="acs-btn-primary"
+              disabled={
+                busy || !file || blocked || (preview && conflict && !policy)
+              }
+            >
+              {t(busy ? "users.processing" : "users.batch.confirmImport")}
+            </button>
+          )}
+        </div>
+      </form>
+    </Overlay>
+  );
+}
+
 function UserForm({
-  // token, // 【暂停登录】
+  token,
   user,
-  // canFace, // 【暂停登录】
+  canFace,
   // 【暂停生物特征授权】
   // policy,
   // policyError,
   // retryPolicy,
   close,
   completed,
-  // onUnauthorized, // 【暂停登录】
+  onUnauthorized,
 }: {
-  // token: string | undefined; // 【暂停登录】
+  token: string | undefined;
   user: UserDetail | null;
-  // canFace: boolean; // 【暂停登录】
+  canFace: boolean;
   // 【暂停生物特征授权】
   // policy: SecurityPolicy | null;
   // policyError: UserMessage;
   // retryPolicy: () => void;
   close: () => void;
   completed: (id: string, notice: string) => void;
-  // onUnauthorized?: () => void; // 【暂停登录】
+  onUnauthorized?: () => void;
 }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
@@ -352,10 +723,11 @@ function UserForm({
   // }
   // 联调期间不依赖隐私策略接口；保留已有拒绝及人员状态限制。
   const faceAllowed =
-    !user || (user.status === "ACTIVE" && user.biometric_opt_out === false);
+    canFace &&
+    (!user || (user.status === "ACTIVE" && user.biometric_opt_out === false));
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (lock.current || conflict) return;
+    if (!token || lock.current || conflict) return;
     const data = new FormData(e.currentTarget);
     const str = (k: string) => String(data.get(k) ?? "").trim();
     const num = (k: string) => (str(k) ? Number(str(k)) : null);
@@ -442,26 +814,26 @@ function UserForm({
           if (user.version == null)
             throw new LocalizedError("users.error.missingVersion");
           // await updateUser(token, id, { ...body, version: user.version });
-          await updateUser(undefined, id, { ...body, version: user.version });
+          await updateUser(token, id, { ...body, version: user.version });
           updated = true;
           setProfileSaved(true);
         } else {
           // await createUser(token, body);
-          await createUser(undefined, body);
+          await createUser(token, body);
           saved = true;
           setCreatedId(id);
         }
       }
       if (file) {
         // await uploadFace(token, id, file);
-        await uploadFace(undefined, id, file);
+        await uploadFace(token, id, file);
 
         completed(id, user ? "users.updatedWithFace" : "users.createdWithFace");
       } else {
         completed(id, user ? "users.updated" : "users.created");
       }
     } catch (e) {
-      // unauthorized(e, onUnauthorized);
+      unauthorized(e, onUnauthorized);
 
       // 只有人员资料更新阶段发生版本冲突时，才锁定表单。
       if (user && !updated && e instanceof ApiError && e.status === 409) {
@@ -695,7 +1067,7 @@ function UserForm({
           */}
         </fieldset>
         {/* {canFace && !createdId && ( */}
-        {!createdId && (
+        {canFace && !createdId && (
           <FacePicker
             file={file}
             change={setFile}
@@ -994,10 +1366,11 @@ function CredentialForm({
 }
 
 function UserDetails({
-  // token, // 【暂停登录】
+  token,
   user,
-  // canWrite, // 【暂停登录】
-  // canFace, // 【暂停登录】
+  canWrite,
+  canFace,
+  canSensitive,
   // 【暂停生物特征授权】
   // policy,
   // policyError,
@@ -1005,12 +1378,13 @@ function UserDetails({
   close,
   edit,
   changed,
-  // onUnauthorized, // 【暂停登录】
+  onUnauthorized,
 }: {
-  // token: string | undefined; // 【暂停登录】
+  token: string | undefined;
   user: UserDetail;
-  // canWrite: boolean; // 【暂停登录】
-  // canFace: boolean; // 【暂停登录】
+  canWrite: boolean;
+  canFace: boolean;
+  canSensitive: boolean;
   // 【暂停生物特征授权】
   // policy: SecurityPolicy | null;
   // policyError: UserMessage;
@@ -1018,7 +1392,7 @@ function UserDetails({
   close: () => void;
   edit: () => void;
   changed: (notice: string, close?: boolean) => void;
-  // onUnauthorized?: () => void; // 【暂停登录】
+  onUnauthorized?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage || i18n.language;
@@ -1028,8 +1402,16 @@ function UserDetails({
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
   const [action, setAction] = useState<
-    "upload" | "disable" | "revoke" | "add" | "edit" | null
+    | "upload"
+    | "disable"
+    | "revoke"
+    | "add"
+    | "edit"
+    | "resetApb"
+    | "privacy"
+    | null
   >(null);
+  const [reason, setReason] = useState("");
   const [credId, setCredId] = useState<number | undefined>();
   const [file, setFile] = useState<File | null>(null);
   const lock = useRef(false);
@@ -1061,13 +1443,13 @@ function UserDetails({
         : user.biometric_opt_out !== false
           ? "users.faceUnknown"
           : "";
-  const faceAllowed = !faceBlockedReason;
+  const faceAllowed = canFace && !faceBlockedReason;
   useEffect(() => {
-    if (tab === "base") return;
+    if (tab === "base" || !token) return;
     const c = new AbortController();
     // listCredentials(token, id, { cred_type: "FACE" }, c.signal)
     listCredentials(
-      undefined,
+      token,
       id,
       tab === "face" ? { cred_type: "FACE" } : undefined,
       c.signal,
@@ -1084,14 +1466,22 @@ function UserDetails({
       .catch((e) => {
         if (!c.signal.aborted) {
           setError(message(e));
-          // unauthorized(e, onUnauthorized);
+          unauthorized(e, onUnauthorized);
         }
       });
     return () => c.abort();
     // }, [token, id, tab, revision, onUnauthorized]);
-  }, [id, tab, revision]);
+  }, [token, id, tab, revision, onUnauthorized]);
   async function execute() {
-    if (lock.current || !action) return;
+    if (!token || lock.current || !action) return;
+    if (
+      action !== "disable" &&
+      action !== "revoke" &&
+      action !== "upload" &&
+      action !== "resetApb"
+    )
+      return;
+    if (action === "disable" && (!canWrite || user.status !== "ACTIVE")) return;
     if (action === "upload" && (!file || !faceAllowed)) return;
     // 【暂停登录】原权限条件，凭证 ID 校验仍保留。
     // if (
@@ -1099,21 +1489,29 @@ function UserDetails({
     //   (action === "revoke" && (!canFace || credId == null))
     // )
     //   return;
-    if (action === "revoke" && credId == null) return;
+    if (action === "revoke" && (!canFace || credId == null)) return;
+    if (action === "resetApb" && (!canSensitive || !reason.trim())) return;
     lock.current = true;
     setBusy(true);
     setError("");
     try {
+      if (action === "resetApb") {
+        await resetUserApb(token, id, reason.trim());
+        changed("users.apb.resetSuccess");
+        setAction(null);
+        setReason("");
+        return;
+      }
       if (action === "disable") {
         // await disableUser(token, id);
-        await disableUser(undefined, id);
+        await disableUser(token, id);
         changed("users.disabled", true);
         return;
       }
       // if (action === "revoke") await revokeCredential(token, id, credId!);
-      if (action === "revoke") await revokeCredential(undefined, id, credId!);
+      if (action === "revoke") await revokeCredential(token, id, credId!);
       // else await uploadFace(token, id, file!, credId);
-      else await uploadFace(undefined, id, file!, credId);
+      else await uploadFace(token, id, file!, credId);
       changed(
         action === "revoke"
           ? tab === "other"
@@ -1126,7 +1524,11 @@ function UserDetails({
       setFaces(null);
       setRevision((v) => v + 1);
     } catch (e) {
-      // unauthorized(e, onUnauthorized);
+      unauthorized(e, onUnauthorized);
+      if (action === "resetApb") {
+        setError(message(e));
+        return;
+      }
       setError(
         () => (translate: TFunction) =>
           translate("users.error.checkCredential", {
@@ -1148,6 +1550,8 @@ function UserDetails({
     body: CreateCredentialRequest | UpdateCredentialRequest,
   ) {
     if (
+      !token ||
+      !canFace ||
       lock.current ||
       user.status !== "ACTIVE" ||
       (action !== "add" && action !== "edit")
@@ -1159,13 +1563,14 @@ function UserDetails({
     setError("");
     try {
       if (action === "add")
-        await addCredential(undefined, id, body as CreateCredentialRequest);
-      else await updateCredential(undefined, id, credId!, body);
+        await addCredential(token, id, body as CreateCredentialRequest);
+      else await updateCredential(token, id, credId!, body);
       changed("users.credentialSaved");
       setAction(null);
       setFaces(null);
       setRevision((v) => v + 1);
     } catch (e) {
+      unauthorized(e, onUnauthorized);
       setError(message(e));
     } finally {
       lock.current = false;
@@ -1321,20 +1726,49 @@ function UserDetails({
               ],
             ]}
           />
-          {/* {canWrite && ( */}
-          <div className="mt-4 flex justify-end gap-2">
-            <button
-              className="acs-btn-outline"
-              disabled={busy || user.status !== "ACTIVE"}
-              onClick={() => setAction("disable")}
-            >
-              {t("users.disableUser")}
-            </button>
-            <button className="acs-btn-primary" disabled={busy} onClick={edit}>
-              {t("devices.edit")}
-            </button>
-          </div>
-          {/* )} */}
+          {canWrite && (
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              {canSensitive && (
+                <button
+                  className="acs-btn-outline"
+                  disabled={busy}
+                  onClick={() => {
+                    setReason("");
+                    setError("");
+                    setAction("resetApb");
+                  }}
+                >
+                  {t("users.apb.reset")}
+                </button>
+              )}
+              {canSensitive && (
+                <button
+                  className="acs-btn-outline"
+                  disabled={busy}
+                  onClick={() => {
+                    setError("");
+                    setAction("privacy");
+                  }}
+                >
+                  {t("users.privacy.export")}
+                </button>
+              )}
+              <button
+                className="acs-btn-outline"
+                disabled={busy || user.status !== "ACTIVE"}
+                onClick={() => setAction("disable")}
+              >
+                {t("users.disableUser")}
+              </button>
+              <button
+                className="acs-btn-primary"
+                disabled={busy}
+                onClick={edit}
+              >
+                {t("devices.edit")}
+              </button>
+            </div>
+          )}
         </>
       ) : tab === "other" ? (
         <div className="space-y-3">
@@ -1346,7 +1780,8 @@ function UserDetails({
               key={f.cred_id ?? i}
               className="border border-border p-3 space-y-2"
             >
-              {action === "edit" &&
+              {canFace &&
+              action === "edit" &&
               f.cred_id != null &&
               credId === f.cred_id ? (
                 renderCredentialForm(f)
@@ -1383,7 +1818,7 @@ function UserDetails({
                         : []),
                     ]}
                   />
-                  {f.cred_id != null && f.status === "ACTIVE" && (
+                  {canFace && f.cred_id != null && f.status === "ACTIVE" && (
                     <div className="flex justify-end gap-2">
                       <button
                         className="acs-btn-outline"
@@ -1421,7 +1856,7 @@ function UserDetails({
               {t("users.noCredentials")}
             </p>
           )}
-          {user.status === "ACTIVE" && faces && !action && (
+          {canFace && user.status === "ACTIVE" && faces && !action && (
             <button
               type="button"
               className="flex w-full items-center justify-center gap-2 border border-border py-3 text-sm text-accent"
@@ -1449,7 +1884,8 @@ function UserDetails({
               key={f.cred_id ?? i}
               className="border border-border p-3 space-y-2"
             >
-              {action === "edit" &&
+              {canFace &&
+              action === "edit" &&
               f.cred_id != null &&
               credId === f.cred_id ? (
                 renderCredentialForm(f)
@@ -1468,7 +1904,7 @@ function UserDetails({
                     ]}
                   />
                   {/* {canFace && f.cred_id != null && f.status === "ACTIVE" && ( */}
-                  {f.cred_id != null && f.status === "ACTIVE" && (
+                  {canFace && f.cred_id != null && f.status === "ACTIVE" && (
                     <div className="flex justify-end gap-2">
                       <button
                         className="acs-btn-outline"
@@ -1531,7 +1967,7 @@ function UserDetails({
               </>
             )}
             {/* {canFace && !faceAllowed && ( */}
-            {!faceAllowed && (
+            {canFace && !faceAllowed && (
               <div className="flex flex-col items-center gap-3 text-sm text-secondary">
                 <p>{renderMessage(t, faceBlockedReason)}</p>
                 {/* 【暂停生物特征授权】
@@ -1584,8 +2020,11 @@ function UserDetails({
           )}
         </div>
       )}
-      {action === "add" && renderCredentialForm()}
-      {action && action !== "add" && action !== "edit" && (
+      {canFace && action === "add" && renderCredentialForm()}
+      {((action === "disable" && canWrite) ||
+        (action === "revoke" && canFace) ||
+        (action === "upload" && faceAllowed) ||
+        (action === "resetApb" && canSensitive)) && (
         <div
           className={
             action === "upload"
@@ -1602,6 +2041,20 @@ function UserDetails({
               }}
               disabled={busy || !faceAllowed}
             />
+          ) : action === "resetApb" ? (
+            <>
+              <p className="text-sm">{t("users.apb.confirmReset")}</p>
+              <label className="acs-label">
+                {t("users.apb.reason")} <span className="text-danger">*</span>
+                <textarea
+                  className="acs-control"
+                  rows={3}
+                  value={reason}
+                  disabled={busy}
+                  onChange={(e) => setReason(e.target.value)}
+                />
+              </label>
+            </>
           ) : (
             <p>
               {action === "disable"
@@ -1626,7 +2079,11 @@ function UserDetails({
             </button>
             <button
               className="acs-btn-primary"
-              disabled={busy || (action === "upload" && !file)}
+              disabled={
+                busy ||
+                (action === "upload" && (!file || !faceAllowed)) ||
+                (action === "resetApb" && !reason.trim())
+              }
               onClick={() => void execute()}
             >
               {busy
@@ -1637,6 +2094,117 @@ function UserDetails({
             </button>
           </div>
         </div>
+      )}
+      {action === "privacy" && canSensitive && (
+        <form
+          className="acs-form mt-4 border-t border-border pt-3"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!token || lock.current) return;
+            const form = e.currentTarget;
+            const data = new FormData(form);
+            const credential = String(data.get("credential") ?? "");
+            const type = data.get("type") === "TOTP" ? "TOTP" : "PASSWORD";
+            const format = data.get("format") === "csv" ? "csv" : "json";
+            const from = String(data.get("from") ?? "");
+            const to = String(data.get("to") ?? "");
+            lock.current = true;
+            setBusy(true);
+            setError("");
+            try {
+              const auth = await stepUpAuth(token, {
+                target_action: "exportUserPrivacyData",
+                reauth_credential: { type, value: credential },
+              });
+              if (!auth?.step_up_token)
+                throw new LocalizedError("api.invalidResponse");
+              const blob = await exportUserPrivacy(
+                token,
+                id,
+                auth.step_up_token,
+                {
+                  format,
+                  ...(from ? { from: new Date(from).toISOString() } : {}),
+                  ...(to ? { to: new Date(to).toISOString() } : {}),
+                },
+              );
+              const url = URL.createObjectURL(blob);
+              const link = document.createElement("a");
+              link.href = url;
+              link.download = `privacy-${id.replace(/[^a-zA-Z0-9_-]/g, "_")}.${format}`;
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+              window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+              changed("users.privacy.exportSuccess");
+              setAction(null);
+            } catch (e) {
+              setError(message(e));
+            } finally {
+              form.reset();
+              lock.current = false;
+              setBusy(false);
+            }
+          }}
+        >
+          <fieldset disabled={busy} className="space-y-3">
+            <p className="text-sm text-secondary">
+              {t("users.privacy.stepUpRequired")}
+            </p>
+            <label className="acs-label">
+              {t("users.privacy.format")}
+              <select className="acs-control" name="format">
+                <option value="json">JSON</option>
+                <option value="csv">CSV</option>
+              </select>
+            </label>
+            <label className="acs-label">
+              {t("users.privacy.from")}
+              <input
+                className="acs-control"
+                type="datetime-local"
+                name="from"
+              />
+            </label>
+            <label className="acs-label">
+              {t("users.privacy.to")}
+              <input className="acs-control" type="datetime-local" name="to" />
+            </label>
+            <label className="acs-label">
+              {t("users.privacy.method")}
+              <select className="acs-control" name="type">
+                <option value="PASSWORD">{t("users.privacy.password")}</option>
+                <option value="TOTP">TOTP</option>
+              </select>
+            </label>
+            <label className="acs-label">
+              {t("users.privacy.credential")}
+              <input
+                className="acs-control"
+                type="password"
+                name="credential"
+                autoComplete="off"
+                required
+              />
+            </label>
+          </fieldset>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              className="acs-btn-outline"
+              disabled={busy}
+              onClick={() => {
+                setAction(null);
+                setError("");
+              }}
+            >
+              {t("devices.cancel")}
+            </button>
+            <button className="acs-btn-primary" disabled={busy}>
+              {t(busy ? "users.processing" : "users.privacy.verifyAndExport")}
+            </button>
+          </div>
+        </form>
       )}
       {error && action !== "edit" && (
         <p role="alert" className="acs-alert-danger mt-3">
@@ -1649,10 +2217,16 @@ function UserDetails({
 
 // 名册同步使用同级页签，复用人员列表的表格、筛选和分页样式。
 function RosterSync({
+  token,
+  canSync,
+  onUnauthorized,
   sync,
   error,
   refresh,
 }: {
+  token: string | undefined;
+  canSync: boolean;
+  onUnauthorized?: () => void;
   sync: SyncStatus | null;
   error: UserMessage;
   refresh: () => void;
@@ -1715,6 +2289,8 @@ function RosterSync({
   }
   async function submitSync() {
     if (
+      !token ||
+      !canSync ||
       lock.current ||
       target === null ||
       !sync ||
@@ -1727,11 +2303,12 @@ function RosterSync({
     setBusy(true);
     setActionError("");
     try {
-      await triggerSync(undefined, target === "" ? undefined : target);
+      await triggerSync(token, target === "" ? undefined : target);
       setTarget(null);
       setNotice("users.sync.requestSent");
       refresh();
     } catch (e) {
+      unauthorized(e, onUnauthorized);
       setActionError(message(e));
     } finally {
       lock.current = false;
@@ -1782,7 +2359,7 @@ function RosterSync({
           <button
             type="button"
             className="acs-btn-primary"
-            disabled={!sync || !!error || !devices.length || busy}
+            disabled={!canSync || !sync || !!error || !devices.length || busy}
             onClick={() => openSync("")}
           >
             {t("users.sync.triggerAll")}
@@ -1870,7 +2447,12 @@ function RosterSync({
                           <button
                             type="button"
                             className="acs-btn-outline !bg-transparent"
-                            disabled={!d.device_mac?.trim() || !!error || busy}
+                            disabled={
+                              !canSync ||
+                              !d.device_mac?.trim() ||
+                              !!error ||
+                              busy
+                            }
                             onClick={() => openSync(d.device_mac!)}
                           >
                             {t("users.sync.trigger")}
@@ -1943,6 +2525,7 @@ function RosterSync({
             type="button"
             className="acs-btn-primary mt-4 w-full"
             disabled={
+              !canSync ||
               busy ||
               !!error ||
               !devices.length ||
@@ -1998,10 +2581,29 @@ const pageTabs = [
   ["sync", "users.sync.tab"],
 ] as const;
 
-export default function UsersPage({
+export default function UsersPage(props: Props = {}) {
+  // 认证身份或权限变化时重置人员数据，避免复用上一个会话的状态。
+  const scope = JSON.stringify([
+    props.token,
+    [...(props.permissions ?? [])].sort(),
+  ]);
+  return <UsersPageContent key={scope} {...props} />;
+}
+
+function UsersPageContent({
+  token,
+  permissions = [],
+  onUnauthorized,
   onBreadcrumbChange,
-}: { onBreadcrumbChange?: (label: string) => void } = {}) {
+}: Props) {
   const { t } = useTranslation();
+  const has = (permission: string) =>
+    permissions.includes("ALL_PERMISSIONS") || permissions.includes(permission);
+  const canRead = Boolean(token) && has("USER_READ");
+  const canWrite = canRead && has("USER_WRITE");
+  const canFace = canRead && has("CREDENTIAL_WRITE");
+  // 同步接口具体 RBAC 权限待 Go 确认；联调阶段仅开放超级管理员。
+  const canSync = Boolean(token) && permissions.includes("ALL_PERMISSIONS");
   // 【暂停生物特征授权】
   // const [serverPolicy, setPolicy] = useState<SecurityPolicy | null>(null);
   // const [serverPolicyError, setPolicyError] = useState<UserMessage>("");
@@ -2049,6 +2651,7 @@ export default function UsersPage({
   const [revision, setRevision] = useState(0);
   const [detail, setDetail] = useState<UserDetail | null>(null);
   const [tab, setTab] = useState<"users" | "sync">("users");
+  const [batch, setBatch] = useState<"csv" | "zip" | null>(null);
   // 复用当前页签名称，同步到公共面包屑。
   useLayoutEffect(() => {
     onBreadcrumbChange?.(t(pageTabs.find(([id]) => id === tab)![1]));
@@ -2063,13 +2666,14 @@ export default function UsersPage({
   }
 
   useEffect(() => {
-    if (tab !== "sync") return;
+    if (tab !== "sync" || !token || !canSync) return;
+    const auth = token;
 
     const c = new AbortController();
     let timer: number | undefined;
 
     function load() {
-      getSyncStatus(undefined, c.signal)
+      getSyncStatus(auth, c.signal)
         .then((r) => {
           if (c.signal.aborted) return;
           if (
@@ -2083,7 +2687,13 @@ export default function UsersPage({
           setSyncError("");
         })
         .catch((e) => {
-          if (!c.signal.aborted) setSyncError(message(e));
+          if (c.signal.aborted) return;
+          if (e instanceof ApiError && e.status === 401) {
+            c.abort();
+            unauthorized(e, onUnauthorized);
+            return;
+          }
+          setSyncError(message(e));
         })
         .finally(() => {
           // 当前请求完成后，5 秒再次获取同步状态。
@@ -2097,7 +2707,7 @@ export default function UsersPage({
       c.abort();
       window.clearTimeout(timer);
     };
-  }, [tab, syncRevision]);
+  }, [tab, syncRevision, token, canSync, onUnauthorized]);
 
   const [form, setForm] = useState<UserDetail | null | undefined>(undefined);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -2105,14 +2715,15 @@ export default function UsersPage({
   const listKey = JSON.stringify([filters, page, pageSize, revision]);
   // const currentList =
   //   canRead && listResult?.key === listKey ? listResult : null;
-  const currentList = listResult?.key === listKey ? listResult : null;
+  const currentList =
+    canRead && listResult?.key === listKey ? listResult : null;
   const users = currentList?.users ?? [];
   const total = currentList?.total ?? 0;
   // const loading = canRead && currentList === null;
-  const loading = currentList === null;
+  const loading = canRead && currentList === null;
   const listError = currentList?.error ?? "";
   // useEffect(() => () => request.current?.abort(), [token]);
-  useEffect(() => () => request.current?.abort(), []);
+  useEffect(() => () => request.current?.abort(), [token]);
   // 【暂停生物特征授权】
   // useEffect(() => {
   // // if (!canRead || !(canWrite || canFace) || previewFacePolicy) return;
@@ -2150,10 +2761,10 @@ export default function UsersPage({
   // // ]);
   // }, [policyRevision]);
   useEffect(() => {
-    // if (!canRead) return;
+    if (!canRead || !token) return;
     const c = new AbortController();
     // listUsers(token, { ...filters, page, page_size: pageSize }, c.signal)
-    listUsers(undefined, { ...filters, page, page_size: pageSize }, c.signal)
+    listUsers(token, { ...filters, page, page_size: pageSize }, c.signal)
       .then((r) => {
         if (c.signal.aborted) return;
         if (
@@ -2182,15 +2793,15 @@ export default function UsersPage({
             total: 0,
             error: message(e),
           });
-          // if (token) unauthorized(e, onUnauthorized);
+          unauthorized(e, onUnauthorized);
         }
       });
     return () => c.abort();
     // }, [token, canRead, filters, page, pageSize, listKey, onUnauthorized]);
-  }, [filters, page, pageSize, listKey]);
+  }, [token, canRead, filters, page, pageSize, listKey, onUnauthorized]);
   async function openUser(id: string, edit = false) {
     // if (!canRead || !id || (edit && !canWrite)) return;
-    if (!id) return;
+    if (!canRead || !token || !id || (edit && !canWrite)) return;
     request.current?.abort();
     const c = new AbortController();
     request.current = c;
@@ -2198,7 +2809,7 @@ export default function UsersPage({
     setError("");
     try {
       // const r = await getUser(token, id, c.signal);
-      const r = await getUser(undefined, id, c.signal);
+      const r = await getUser(token, id, c.signal);
       if (c.signal.aborted) return;
       if (!r || r.user_id !== id)
         throw new LocalizedError("users.error.detailMismatch");
@@ -2209,7 +2820,7 @@ export default function UsersPage({
     } catch (e) {
       if (!c.signal.aborted) {
         setError(message(e));
-        // unauthorized(e, onUnauthorized);
+        unauthorized(e, onUnauthorized);
       }
     } finally {
       if (!c.signal.aborted) setDetailLoading(false);
@@ -2232,26 +2843,28 @@ export default function UsersPage({
   return (
     <section aria-label={t("navigation.users")} className="acs-panel acs-page">
       <div className="acs-panel-header acs-panel-header-tabs">
-        {pageTabs.map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            aria-pressed={tab === id}
-            disabled={detailLoading}
-            className={`acs-tab ${tab === id ? "acs-tab-active" : ""}`}
-            onClick={() => {
-              if (tab === id) return;
-              if (id === "sync") {
-                setSync(null);
-                setSyncError("");
-              }
-              setTab(id);
-            }}
-          >
-            {t(label)}
-          </button>
-        ))}
-        <button
+        {pageTabs
+          .filter(([id]) => id !== "sync" || canSync)
+          .map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={tab === id}
+              disabled={detailLoading}
+              className={`acs-tab ${tab === id ? "acs-tab-active" : ""}`}
+              onClick={() => {
+                if (tab === id) return;
+                if (id === "sync") {
+                  setSync(null);
+                  setSyncError("");
+                }
+                setTab(id);
+              }}
+            >
+              {t(label)}
+            </button>
+          ))}
+        {/* <button
           type="button"
           className="acs-refresh-btn ml-auto self-center"
           title={t("devices.refresh")}
@@ -2283,14 +2896,21 @@ export default function UsersPage({
           >
             <path d="M20 7v5h-5M4 17v-5h5M6 7a8 8 0 0 1 13 1l1 4M18 17a8 8 0 0 1-13-1l-1-4" />
           </svg>
-        </button>
+        </button> */}
       </div>
-      {tab === "sync" && (
-        <RosterSync sync={sync} error={syncError} refresh={refreshSync} />
+      {tab === "sync" && canSync && (
+        <RosterSync
+          token={token}
+          canSync={canSync}
+          onUnauthorized={onUnauthorized}
+          sync={sync}
+          error={syncError}
+          refresh={refreshSync}
+        />
       )}
       <div hidden={tab !== "users"}>
         <form
-          className="acs-filter-bar"
+          className="acs-filter-bar acs-users-filter-bar"
           onSubmit={query}
           onReset={() => {
             setError("");
@@ -2340,19 +2960,39 @@ export default function UsersPage({
           </select>
           <div className="acs-filter-actions xl:justify-self-end whitespace-nowrap">
             {/* <button className="acs-btn-primary" disabled={!canRead}> */}
-            <button className="acs-btn-primary">{t("devices.query")}</button>
+            <button className="acs-btn-primary" disabled={!canRead}>
+              {t("devices.query")}
+            </button>
             <button type="reset" className="acs-btn-outline">
               {t("devices.reset")}
             </button>
-            {/* {canWrite && ( */}
-            <button
-              type="button"
-              className="acs-btn-primary"
-              onClick={() => setForm(null)}
-            >
-              {t("users.addUser")}
-            </button>
-            {/* )} */}
+            {canWrite && (
+              <button
+                type="button"
+                className="acs-btn-primary"
+                onClick={() => setForm(null)}
+              >
+                {t("users.addUser")}
+              </button>
+            )}
+            {canWrite && (
+              <button
+                type="button"
+                className="acs-btn-primary"
+                onClick={() => setBatch("csv")}
+              >
+                {t("users.batch.userTitle")}
+              </button>
+            )}
+            {canFace && (
+              <button
+                type="button"
+                className="acs-btn-primary"
+                onClick={() => setBatch("zip")}
+              >
+                {t("users.batch.faceTitle")}
+              </button>
+            )}
           </div>
         </form>
         {notice && (
@@ -2377,7 +3017,9 @@ export default function UsersPage({
         </p>
       ) : loading ? (
       */}
-        {loading ? (
+        {!canRead ? (
+          <p className="py-5 text-secondary">{t("api.forbidden")}</p>
+        ) : loading ? (
           <p role="status" className="py-5 text-secondary">
             {t("users.loadingUsers")}
           </p>
@@ -2419,21 +3061,21 @@ export default function UsersPage({
                         <button
                           className="acs-btn-outline !bg-transparent"
                           // disabled={!canRead || !u.user_id || detailLoading}
-                          disabled={!u.user_id || detailLoading}
+                          disabled={!canRead || !u.user_id || detailLoading}
                           onClick={() => void openUser(u.user_id!)}
                         >
                           {t("devices.detail")}
                         </button>
-                        {/* {canWrite && ( */}
-                        <button
-                          className="acs-btn-outline !bg-transparent ml-2"
-                          // disabled={!canRead || !u.user_id || detailLoading}
-                          disabled={!u.user_id || detailLoading}
-                          onClick={() => void openUser(u.user_id!, true)}
-                        >
-                          {t("devices.edit")}
-                        </button>
-                        {/* )} */}
+                        {canWrite && (
+                          <button
+                            className="acs-btn-outline !bg-transparent ml-2"
+                            // disabled={!canRead || !u.user_id || detailLoading}
+                            disabled={!canRead || !u.user_id || detailLoading}
+                            onClick={() => void openUser(u.user_id!, true)}
+                          >
+                            {t("devices.edit")}
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -2464,17 +3106,17 @@ export default function UsersPage({
         )}
       </div>
       {/* {form !== undefined && canWrite && ( */}
-      {form !== undefined && (
+      {form !== undefined && canWrite && (
         <UserForm
-          // token={token} // 【暂停登录】
+          token={token}
           user={form}
-          // canFace={canFace} // 【暂停登录】
+          canFace={canFace}
           // 【暂停生物特征授权】
           // policy={policy}
           // policyError={policyError}
           // retryPolicy={retryPolicy}
           close={() => setForm(undefined)}
-          // onUnauthorized={onUnauthorized} // 【暂停登录】
+          onUnauthorized={onUnauthorized}
           completed={(id, msg) => {
             setForm(undefined);
             setNotice(msg);
@@ -2483,21 +3125,32 @@ export default function UsersPage({
           }}
         />
       )}
+      {batch && (batch === "csv" ? canWrite : canFace) && (
+        <BatchImportDrawer
+          key={batch}
+          token={token}
+          mode={batch}
+          close={() => setBatch(null)}
+          completed={() => setRevision((v) => v + 1)}
+          onUnauthorized={onUnauthorized}
+        />
+      )}
       {/* {detail && canRead && ( */}
-      {detail && (
+      {detail && canRead && (
         <UserDetails
           key={detail.user_id}
-          // token={token} // 【暂停登录】
+          token={token}
           user={detail}
-          // canWrite={canWrite} // 【暂停登录】
-          // canFace={canFace} // 【暂停登录】
+          canSensitive={canSync && canWrite}
+          canWrite={canWrite}
+          canFace={canFace}
           // 【暂停生物特征授权】
           // policy={policy}
           // policyError={policyError}
           // retryPolicy={retryPolicy}
           close={() => setDetail(null)}
           edit={() => void openUser(detail.user_id!, true)}
-          // onUnauthorized={onUnauthorized} // 【暂停登录】
+          onUnauthorized={onUnauthorized}
           changed={(msg, close) => {
             setNotice(msg);
             setRevision((v) => v + 1);
